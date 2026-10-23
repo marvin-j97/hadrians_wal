@@ -1,0 +1,13 @@
+[package]
+name = "hadrians_wal"
+version = "0.0.1"
+edition = "2021"
+
+[dependencies]
+byteorder = { package = "byteorder-lite", version = "0.1.0" }
+tempfile = "3.27.0"
+xxhash-rust = { version = "0.8.19", features = ["xxh3"] }
+
+[dev-dependencies]
+tempfile = "3.27.0"
+test-log = "0.2.21"
