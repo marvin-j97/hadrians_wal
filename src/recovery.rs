@@ -195,18 +195,23 @@ impl Recovery {
         Ok(Wal {
             writer: {
                 let path = format_wal_fragment_name(&self.path, self.current_fragment);
+
                 eprintln!(
                     "Restoring active fragment as writer: {} @ 0x{:X}",
                     path.display(),
                     self.last_valid_pos,
                 );
+
                 let mut file = OpenOptions::new().write(true).open(&path)?;
                 file.set_len(self.last_valid_pos)?;
+
                 if self.last_valid_pos < PREALLOCATED_BYTES {
                     file.set_len(PREALLOCATED_BYTES)?;
                 }
+
                 file.seek(std::io::SeekFrom::Start(self.last_valid_pos))?;
                 file.sync_all()?;
+
                 BufWriter::new(file)
             },
             current_fragment: self.current_fragment,
