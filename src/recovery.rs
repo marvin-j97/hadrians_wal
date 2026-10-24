@@ -1,6 +1,7 @@
+use std::collections::VecDeque;
 use std::fs::{DirEntry, File, OpenOptions};
 use std::hash::Hasher;
-use std::io::{BufReader, BufWriter, Read, Seek, Write};
+use std::io::{BufReader, BufWriter, Read, Seek};
 use std::path::PathBuf;
 
 use byteorder::{ReadBytesExt, LE};
@@ -172,6 +173,7 @@ pub struct Recovery {
     pub(crate) highest_seqno: Option<SeqNo>,
     pub(crate) last_valid_pos: u64,
     pub(crate) base_seqno: u64,
+    pub(crate) sealed_fragments: VecDeque<FragmentId>,
 }
 
 // TODO: error handling
@@ -212,6 +214,7 @@ impl Recovery {
             seqno: self.highest_seqno.map(|x| x + 1).unwrap_or_default(),
             active_size: self.last_valid_pos, // TODO: should be the as --------v | need to truncate file
             base_seqno: self.base_seqno,
+            sealed_fragments: self.sealed_fragments,
         })
     }
 
@@ -247,17 +250,26 @@ impl Recovery {
             let b_id = extract_fragment_id(b);
             a_id.cmp(&b_id)
         });
-        eprintln!(
+        log::trace!(
             "Recovered {} WAL fragments: {:#?}",
             fragment_paths.len(),
             fragment_paths,
         );
 
-        self.current_fragment = fragment_paths.len() as u64 - 1;
+        self.current_fragment = fragment_paths
+            .last()
+            .map(extract_fragment_id)
+            .unwrap_or_default();
+
+        self.sealed_fragments = fragment_paths
+            .iter()
+            .take(fragment_paths.len().saturating_sub(1))
+            .map(extract_fragment_id)
+            .collect();
 
         for fragment in fragment_paths.into_iter().map(|dirent| {
             let id = extract_fragment_id(&dirent);
-            eprintln!("Opening fragment #{id}");
+            log::trace!("Opening WAL fragment #{id}");
             FragmentIter::new(dirent.path(), id)
         }) {
             let mut fragment = fragment?;
@@ -273,6 +285,8 @@ impl Recovery {
             self.last_valid_pos = fragment.last_valid_pos();
             self.base_seqno = fragment.base_seqno();
         }
+
+        log::trace!("WAL recovery completed");
 
         self.into_writer()
     }
