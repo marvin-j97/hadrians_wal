@@ -135,7 +135,7 @@ dependencies = [
 ]
 
 [[package]]
-name = "hadrians_wal"
+name = "hwal"
 version = "0.0.1"
 dependencies = [
  "byteorder-lite",

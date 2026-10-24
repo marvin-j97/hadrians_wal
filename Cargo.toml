@@ -1,10 +1,10 @@
 [package]
-name = "hadrians_wal"
+name = "hwal"
 description = "A simple file-based, rotating write-ahead log with checksumming"
 license = "MIT OR Apache-2.0"
 version = "0.0.1"
 edition = "2021"
-rust-version = "1.86.0"
+rust-version = "1.87.0"
 include = ["src/**/*", "LICENSE-APACHE", "LICENSE-MIT", "README.md"]
 repository = "https://github.com/fjall-rs/hadrians-wal"
 homepage = "https://github.com/fjall-rs/hadrians-wal"
@@ -12,7 +12,7 @@ keywords = ["wal", "journal", "log", "durability"]
 categories = ["data-structures", "database-implementations", "algorithms"]
 
 [lib]
-name = "hadrians_wal"
+name = "hwal"
 path = "src/lib.rs"
 
 [dependencies]
