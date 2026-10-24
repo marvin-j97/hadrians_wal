@@ -11,7 +11,7 @@ pub struct Record {
 impl Record {
     /// Returns the record seqno.
     #[must_use]
-    pub fn seqno(&self) -> SeqNo {
+    pub(crate) fn seqno(&self) -> SeqNo {
         self.seqno
     }
 

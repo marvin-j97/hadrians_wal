@@ -2,7 +2,7 @@ use std::collections::VecDeque;
 use std::fs::{DirEntry, File, OpenOptions};
 use std::hash::Hasher;
 use std::io::{BufReader, BufWriter, Read, Seek};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use byteorder::{ReadBytesExt, LE};
 use varint_rs::VarintReader;
@@ -11,6 +11,54 @@ use crate::checksum::ChecksummedReader;
 use crate::io::CountingReader;
 use crate::record::Record;
 use crate::{format_wal_fragment_name, FragmentId, SeqNo, Wal, HEADER, PREALLOCATED_BYTES};
+
+struct Replay {
+    path: PathBuf,
+    fragments: VecDeque<FragmentId>,
+    inner: Option<FragmentIter>,
+}
+
+impl Replay {
+    pub fn new(path: PathBuf, mut fragments: VecDeque<FragmentId>) -> crate::Result<Self> {
+        let id = fragments
+            .pop_front()
+            .expect("should have at least one fragment");
+
+        let inner = Some(FragmentIter::new(&path, id)?);
+
+        Ok(Self {
+            path,
+            fragments,
+            inner,
+        })
+    }
+}
+
+enum ReplayItem {
+    Record(Record),
+    EndFragment(FragmentIter),
+}
+
+impl Iterator for Replay {
+    type Item = crate::Result<ReplayItem>;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        if let Some(record) = self.inner.as_mut()?.next() {
+            Some(record.map(ReplayItem::Record))
+        } else {
+            let next_id = self.fragments.pop_front();
+
+            // TODO: handle error
+            let prev = std::mem::replace(
+                &mut self.inner,
+                next_id.map(|id| FragmentIter::new(&self.path, id).expect("fix")),
+            )
+            .expect("should exist");
+
+            Some(Ok(ReplayItem::EndFragment(prev)))
+        }
+    }
+}
 
 /// A WAL fragment
 pub struct FragmentIter {
@@ -23,7 +71,10 @@ pub struct FragmentIter {
 }
 
 impl FragmentIter {
-    pub(crate) fn new(path: PathBuf, id: FragmentId) -> crate::Result<Self> {
+    pub(crate) fn new(path: &Path, id: FragmentId) -> crate::Result<Self> {
+        let path = format_wal_fragment_name(path, id);
+
+        log::trace!("Opening fragment reader at {}", path.display());
         let file = File::open(path)?;
 
         Ok(Self {
@@ -34,18 +85,6 @@ impl FragmentIter {
             last_valid_pos: 0,
             base_seqno: 0,
         })
-    }
-
-    /// The fragment ID.
-    #[must_use]
-    pub fn id(&self) -> FragmentId {
-        self.id
-    }
-
-    /// Whether the fragment is the active (last) one.
-    #[must_use]
-    pub fn is_active(&self) -> bool {
-        unimplemented!()
     }
 
     fn last_valid_pos(&self) -> u64 {
@@ -174,6 +213,10 @@ pub struct Recovery {
     pub(crate) last_valid_pos: u64,
     pub(crate) base_seqno: u64,
     pub(crate) sealed_fragments: VecDeque<FragmentId>,
+
+    replay: Replay,
+
+    expected_seqno: Option<SeqNo>,
 }
 
 // TODO: error handling
@@ -185,7 +228,114 @@ fn extract_fragment_id(dirent: &DirEntry) -> FragmentId {
     s.parse().unwrap()
 }
 
+fn collect_fragment_files(path: &Path) -> crate::Result<Vec<DirEntry>> {
+    let mut fragment_paths = std::fs::read_dir(path)?
+        .filter_map(|dirent| match dirent {
+            Ok(dirent) => {
+                if dirent
+                    .path()
+                    .as_os_str()
+                    .to_string_lossy()
+                    .ends_with(".wal")
+                {
+                    Some(Ok(dirent))
+                } else {
+                    None
+                }
+            }
+            Err(e) => Some(Err(e)),
+        })
+        .collect::<std::result::Result<Vec<_>, _>>()?;
+
+    fragment_paths.sort_by(|a, b| {
+        let a_id = extract_fragment_id(a);
+        let b_id = extract_fragment_id(b);
+        a_id.cmp(&b_id)
+    });
+
+    log::trace!(
+        "Recovered {} WAL fragments: {:#?}",
+        fragment_paths.len(),
+        fragment_paths,
+    );
+
+    Ok(fragment_paths)
+}
+
+impl Iterator for Recovery {
+    type Item = crate::Result<Record>;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        loop {
+            match self.replay.next()? {
+                Ok(ReplayItem::Record(record)) => {
+                    let seqno = record.seqno();
+
+                    match self.expected_seqno {
+                        Some(s) => {
+                            if seqno == s {
+                                self.expected_seqno = Some(seqno + 1);
+                            } else {
+                                return Some(Err(crate::Error::SequenceGap(s)));
+                            }
+                        }
+                        None => {
+                            self.expected_seqno = Some(seqno + 1);
+                        }
+                    }
+
+                    return Some(Ok(record));
+                }
+                Ok(ReplayItem::EndFragment(fragment)) => {
+                    if let Some(seqno) = fragment.get_highest_seqno() {
+                        self.highest_seqno = Some(seqno);
+                    }
+
+                    self.last_valid_pos = fragment.last_valid_pos();
+                    self.base_seqno = fragment.base_seqno();
+                }
+                Err(e) => return Some(Err(e)),
+            }
+        }
+    }
+}
+
 impl Recovery {
+    pub(crate) fn new(path: PathBuf) -> crate::Result<Self> {
+        log::debug!("Initializing WAL recovery at {}", path.display());
+
+        let fragment_paths = collect_fragment_files(&path)?;
+
+        let replay = Replay::new(
+            path.clone(),
+            fragment_paths
+                .iter()
+                .map(extract_fragment_id)
+                .collect::<VecDeque<_>>(),
+        )?;
+
+        Ok(Self {
+            path,
+            current_fragment: fragment_paths
+                .last()
+                .map(extract_fragment_id)
+                .unwrap_or_default(),
+            highest_seqno: None,
+            last_valid_pos: 0,
+            base_seqno: 0,
+
+            sealed_fragments: fragment_paths
+                .iter()
+                .take(fragment_paths.len().saturating_sub(1))
+                .map(extract_fragment_id)
+                .collect::<VecDeque<_>>(),
+
+            replay,
+
+            expected_seqno: None,
+        })
+    }
+
     /// Converts the recovery into a `Wal`.
     ///
     /// # Errors
@@ -214,85 +364,12 @@ impl Recovery {
 
                 BufWriter::new(file)
             },
-            current_fragment: self.current_fragment,
             path: self.path,
+            current_fragment: self.current_fragment,
             seqno: self.highest_seqno.map(|x| x + 1).unwrap_or_default(),
-            active_size: self.last_valid_pos, // TODO: should be the as --------v | need to truncate file
+            active_size: self.last_valid_pos,
             base_seqno: self.base_seqno,
             sealed_fragments: self.sealed_fragments,
         })
-    }
-
-    /// Replays the WAL.
-    ///
-    /// # Errors
-    ///
-    /// Errors if an I/O error occurred.
-    pub fn replay(
-        mut self,
-        mut f: impl FnMut(&mut FragmentIter) -> crate::Result<()>,
-    ) -> crate::Result<Wal> {
-        let mut fragment_paths = std::fs::read_dir(&self.path)?
-            .filter_map(|dirent| match dirent {
-                Ok(dirent) => {
-                    if dirent
-                        .path()
-                        .as_os_str()
-                        .to_string_lossy()
-                        .ends_with(".wal")
-                    {
-                        Some(Ok(dirent))
-                    } else {
-                        None
-                    }
-                }
-                Err(e) => Some(Err(e)),
-            })
-            .collect::<std::result::Result<Vec<_>, _>>()?;
-
-        fragment_paths.sort_by(|a, b| {
-            let a_id = extract_fragment_id(a);
-            let b_id = extract_fragment_id(b);
-            a_id.cmp(&b_id)
-        });
-        log::trace!(
-            "Recovered {} WAL fragments: {:#?}",
-            fragment_paths.len(),
-            fragment_paths,
-        );
-
-        self.current_fragment = fragment_paths
-            .last()
-            .map(extract_fragment_id)
-            .unwrap_or_default();
-
-        self.sealed_fragments = fragment_paths
-            .iter()
-            .take(fragment_paths.len().saturating_sub(1))
-            .map(extract_fragment_id)
-            .collect();
-
-        for fragment in fragment_paths.into_iter().map(|dirent| {
-            let id = extract_fragment_id(&dirent);
-            log::trace!("Opening WAL fragment #{id}");
-            FragmentIter::new(dirent.path(), id)
-        }) {
-            let mut fragment = fragment?;
-            f(&mut fragment)?;
-
-            // TODO: handle error
-            assert!(fragment.next().is_none(), "Fragment was not fully replayed",);
-
-            if let Some(seqno) = fragment.get_highest_seqno() {
-                self.highest_seqno = Some(seqno);
-            }
-
-            self.last_valid_pos = fragment.last_valid_pos();
-            self.base_seqno = fragment.base_seqno();
-        }
-
-        log::trace!("WAL recovery completed");
-
-        self.into_writer()
     }
 }

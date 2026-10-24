@@ -21,13 +21,12 @@
 //! // Recover the WAL
 //! let mut recovered = Vec::new();
 //!
-//! Wal::recover(&dir).replay(|fragment| {
-//!     for record in fragment {
-//!         let record = record?;
-//!         recovered.push(record.payload().to_vec());
-//!     }
-//!     Ok(())
-//! })?;
+//! let mut recovery = Wal::recover(&dir)?;
+//!
+//! for record in recovery.by_ref() {
+//!     let record = record?;
+//!     recovered.push(record.payload().to_vec());
+//! }
 //!
 //! assert_eq!(recovered, vec![b"hello, WAL!".to_vec()]);
 //! # Ok(())
@@ -113,19 +112,13 @@ fn format_wal_fragment_name(path: &Path, id: FragmentId) -> PathBuf {
 
 impl Wal {
     /// Prepares a WAL recovery.
-    pub fn recover(path: impl AsRef<Path>) -> Recovery {
+    ///
+    /// # Errors
+    ///
+    /// Errors if an I/O error occurred.
+    pub fn recover(path: impl AsRef<Path>) -> crate::Result<Recovery> {
         let path = std::path::absolute(path.as_ref()).expect("path should be valid");
-
-        log::debug!("Initializing WAL recovery at {}", path.display());
-
-        Recovery {
-            path,
-            current_fragment: 0,
-            highest_seqno: None,
-            last_valid_pos: 0,
-            base_seqno: 0,
-            sealed_fragments: VecDeque::new(),
-        }
+        Recovery::new(path)
     }
 
     // TODO: On unix, fsync parent folder
@@ -330,7 +323,6 @@ mod tests {
     #[test]
     fn decoder_reads_record_and_stops_at_eof() -> crate::Result<()> {
         let dir = tempdir()?;
-        let path = dir.path().join("0.wal");
 
         {
             let mut wal = Wal::create(dir.path())?;
@@ -338,7 +330,7 @@ mod tests {
             wal.flush(SyncAll)?;
         }
 
-        let mut fragment = FragmentIter::new(path, 0)?;
+        let mut fragment = FragmentIter::new(dir.path(), 0)?;
         assert_eq!(
             fragment
                 .next()
@@ -354,7 +346,6 @@ mod tests {
     #[test]
     fn decoder_rejects_checksum_mismatch() -> crate::Result<()> {
         let dir = tempdir()?;
-        let path = dir.path().join("0.wal");
 
         {
             let mut wal = Wal::create(dir.path())?;
@@ -363,12 +354,14 @@ mod tests {
         }
 
         {
-            let mut file = OpenOptions::new().write(true).open(&path)?;
+            let mut file = OpenOptions::new()
+                .write(true)
+                .open(dir.path().join("0.wal"))?;
             file.seek(SeekFrom::Start(13))?;
             file.write_all(&u64::to_le_bytes(0))?;
         }
 
-        let mut fragment = FragmentIter::new(path, 0)?;
+        let mut fragment = FragmentIter::new(dir.path(), 0)?;
         assert!(matches!(fragment.next(), Some(Err(_))));
 
         Ok(())
@@ -387,14 +380,11 @@ mod tests {
         {
             let mut recovered = Vec::new();
 
-            let recovery = Wal::recover(dir.path());
+            let recovery = Wal::recover(dir.path())?;
 
-            recovery.replay(|fragment| {
-                for record in fragment {
-                    recovered.push(record?.payload().to_vec());
-                }
-                Ok(())
-            })?;
+            for record in recovery {
+                recovered.push(record?.payload().to_vec());
+            }
 
             assert_eq!(
                 [b"hello world!".to_vec()],
@@ -421,14 +411,11 @@ mod tests {
         {
             let mut recovered = Vec::new();
 
-            let recovery = Wal::recover(dir.path());
+            let mut recovery = Wal::recover(dir.path())?;
 
-            recovery.replay(|fragment| {
-                for record in fragment {
-                    recovered.push(record?.payload().to_vec());
-                }
-                Ok(())
-            })?;
+            for record in recovery.by_ref() {
+                recovered.push(record?.payload().to_vec());
+            }
 
             assert_eq!(
                 [b"hello world!".to_vec(), b"see you world!".to_vec()],
@@ -455,15 +442,14 @@ mod tests {
         {
             let mut recovered = Vec::new();
 
-            let recovery = Wal::recover(dir.path());
+            let mut recovery = Wal::recover(dir.path())?;
 
-            let mut wal = recovery.replay(|fragment| {
-                for record in fragment {
-                    let record = record?;
-                    recovered.push((record.seqno(), record.payload().to_vec()));
-                }
-                Ok(())
-            })?;
+            for record in recovery.by_ref() {
+                let record = record?;
+                recovered.push((record.seqno(), record.payload().to_vec()));
+            }
+
+            let mut wal = recovery.into_writer()?;
 
             assert_eq!(
                 [
@@ -482,15 +468,12 @@ mod tests {
         {
             let mut recovered = Vec::new();
 
-            let recovery = Wal::recover(dir.path());
+            let mut recovery = Wal::recover(dir.path())?;
 
-            recovery.replay(|fragment| {
-                for record in fragment {
-                    let record = record?;
-                    recovered.push((record.seqno(), record.payload().to_vec()));
-                }
-                Ok(())
-            })?;
+            for record in recovery.by_ref() {
+                let record = record?;
+                recovered.push((record.seqno(), record.payload().to_vec()));
+            }
 
             assert_eq!(
                 [
@@ -500,7 +483,7 @@ mod tests {
                     (3, b"5678".to_vec()),
                 ],
                 &*recovered,
-                "should have recovered both records",
+                "should have recovered all records",
             );
         }
 
@@ -578,12 +561,14 @@ mod tests {
             wal.flush(SyncAll)?;
         }
 
-        let mut wal = Wal::recover(dir.path()).replay(|fragment| {
-            for record in fragment {
-                let _record = record?;
-            }
-            Ok(())
-        })?;
+        let mut wal = Wal::recover(dir.path())?;
+
+        // Replay
+        for x in wal.by_ref() {
+            x?;
+        }
+
+        let mut wal = wal.into_writer()?;
 
         assert_eq!(wal.sealed_fragment_count(), 2);
 
@@ -601,13 +586,13 @@ mod tests {
 
         let first_fragment_size = {
             let mut wal = Wal::create(dir.path())?;
+            wal.append(b"0")?;
             wal.append(b"1")?;
-            wal.append(b"2")?;
             let first_fragment_size = wal.active_fragment_size();
-            wal.append(b"3")?;
+            wal.append(b"2")?;
             wal.rotate()?;
+            wal.append(b"3")?;
             wal.append(b"4")?;
-            wal.append(b"5")?;
             wal.flush(SyncAll)?;
 
             first_fragment_size
@@ -622,35 +607,12 @@ mod tests {
             first_fragment.sync_all()?;
         }
 
-        let mut seqnos = Vec::new();
-        let mut expected = Option::<SeqNo>::None;
-        let mut found_gap = false;
-
-        Wal::recover(dir.path()).replay(|fragment| {
-            for record in fragment {
-                let seqno = record?.seqno();
-
-                match expected {
-                    Some(s) => {
-                        if seqno == s {
-                            expected = Some(seqno + 1);
-                        } else {
-                            found_gap = true;
-                        }
-                    }
-                    None => {
-                        expected = Some(seqno + 1);
-                    }
-                }
-
-                seqnos.push(seqno);
+        for item in Wal::recover(dir.path())? {
+            if matches!(item, Err(crate::Error::SequenceGap(2))) {
+                return Ok(());
             }
-            Ok(())
-        })?;
+        }
 
-        assert_eq!(seqnos, vec![0, 1, 3, 4]);
-        assert!(found_gap, "must have found a gap");
-
-        Ok(())
+        panic!("should have detected sequence gap at 3");
     }
 }
