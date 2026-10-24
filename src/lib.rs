@@ -7,10 +7,10 @@
 //! # Example
 //!
 //! ```
-//! use hadrians_wal::{DurabilityLevel, Wal};
+//! use hwal::{DurabilityLevel, Wal};
 //! # use tempfile::tempdir;
 //!
-//! # fn main() -> hadrians_wal::Result<()> {
+//! # fn main() -> hwal::Result<()> {
 //! # let dir = tempdir()?;
 //! // Open a WAL and write some stuff
 //! let mut wal = Wal::create(&dir)?;
