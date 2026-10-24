@@ -1,8 +1,38 @@
-//! Copyright (c) 2026-present, fjall-rs
-//! This source code is licensed under both the Apache 2.0 and MIT License
-//! (found in the LICENSE-* files in the repository)
+// Copyright (c) 2026-present, fjall-rs
+// This source code is licensed under both the Apache 2.0 and MIT License
+// (found in the LICENSE-* files in the repository)
 
-// A write-ahead log
+//! A simple file-based, rotating write-ahead log with checksumming.
+//!
+//! # Example
+//!
+//! ```
+//! use hadrians_wal::{DurabilityLevel, Wal};
+//! # use tempfile::tempdir;
+//!
+//! # fn main() -> hadrians_wal::Result<()> {
+//! # let dir = tempdir()?;
+//! // Open a WAL and write some stuff
+//! let mut wal = Wal::create(&dir)?;
+//! wal.append(b"hello, WAL!")?;
+//! wal.flush(DurabilityLevel::SyncAll)?;
+//! drop(wal);
+//!
+//! // Recover the WAL
+//! let mut recovered = Vec::new();
+//!
+//! Wal::recover(&dir).replay(|fragment| {
+//!     for record in fragment {
+//!         let record = record?;
+//!         recovered.push(record.payload().to_vec());
+//!     }
+//!     Ok(())
+//! })?;
+//!
+//! assert_eq!(recovered, vec![b"hello, WAL!".to_vec()]);
+//! # Ok(())
+//! # }
+//! ```
 
 #![forbid(unsafe_code)]
 #![deny(clippy::all, missing_docs)]
@@ -17,18 +47,24 @@
 mod checksum;
 mod error;
 mod file;
+mod io;
+mod record;
+mod recovery;
 
-use std::fs::{DirEntry, File, OpenOptions};
+use std::collections::VecDeque;
+use std::fs::File;
 use std::hash::Hasher;
-use std::io::{BufReader, BufWriter, Read, Seek, Write};
+use std::io::{BufWriter, Write};
 use std::path::{Path, PathBuf};
 
-use byteorder::{ReadBytesExt, WriteBytesExt, LE};
+use byteorder::{WriteBytesExt, LE};
 pub use error::{Error, Result};
-use varint_rs::{VarintReader, VarintWriter};
+use varint_rs::VarintWriter;
 
-use crate::checksum::{ChecksummedReader, ChecksummedWriter};
+use crate::checksum::ChecksummedWriter;
 use crate::file::fsync_directory;
+use crate::io::CountingWriter;
+use crate::recovery::Recovery;
 
 /// Fragment ID
 ///
@@ -58,343 +94,6 @@ pub enum DurabilityLevel {
     SyncAll,
 }
 
-/// WAL record
-#[derive(Debug)]
-pub struct Record {
-    payload: Vec<u8>,
-    seqno: SeqNo,
-    fragment_id: FragmentId,
-}
-
-impl Record {
-    /// Returns the record seqno.
-    #[must_use]
-    pub fn seqno(&self) -> SeqNo {
-        self.seqno
-    }
-
-    /// Returns the ID of the fragment this record is contained in.
-    #[must_use]
-    pub fn fragment_id(&self) -> FragmentId {
-        self.fragment_id
-    }
-
-    /// Returns the user payload.
-    #[must_use]
-    pub fn payload(&self) -> &[u8] {
-        &self.payload
-    }
-}
-
-struct CountingReader<R: Read> {
-    inner: R,
-    count: u64,
-}
-
-impl<R: Read> Read for CountingReader<R> {
-    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
-        let n = self.inner.read(buf)?;
-        self.count += n as u64;
-        Ok(n)
-    }
-}
-
-impl<R: Read> CountingReader<R> {
-    pub fn new(inner: R) -> Self {
-        Self { inner, count: 0 }
-    }
-}
-
-struct CountingWriter<W: Write> {
-    inner: W,
-    count: u64,
-}
-
-impl<W: Write> Write for CountingWriter<W> {
-    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
-        let n = self.inner.write(buf)?;
-        self.count += n as u64;
-        Ok(n)
-    }
-
-    fn flush(&mut self) -> std::io::Result<()> {
-        self.inner.flush()
-    }
-}
-
-impl<W: Write> CountingWriter<W> {
-    pub fn new(inner: W) -> Self {
-        Self { inner, count: 0 }
-    }
-}
-
-/// A WAL fragment
-pub struct FragmentIter {
-    id: FragmentId,
-    reader: BufReader<File>,
-    highest_seqno: u64,
-    item_count: usize,
-    last_valid_pos: u64,
-    base_seqno: u64,
-}
-
-impl FragmentIter {
-    fn new(path: PathBuf, id: FragmentId) -> crate::Result<Self> {
-        let file = File::open(path)?;
-
-        Ok(Self {
-            id,
-            reader: BufReader::new(file),
-            highest_seqno: 0,
-            item_count: 0,
-            last_valid_pos: 0,
-            base_seqno: 0,
-        })
-    }
-
-    /// The fragment ID.
-    #[must_use]
-    pub fn id(&self) -> FragmentId {
-        self.id
-    }
-
-    /// Whether the fragment is the active (last) one.
-    #[must_use]
-    pub fn is_active(&self) -> bool {
-        unimplemented!()
-    }
-
-    fn last_valid_pos(&self) -> u64 {
-        self.last_valid_pos
-    }
-
-    fn get_highest_seqno(&self) -> Option<SeqNo> {
-        if self.item_count == 0 {
-            None
-        } else {
-            Some(self.highest_seqno)
-        }
-    }
-
-    fn base_seqno(&self) -> u64 {
-        self.base_seqno
-    }
-
-    fn decode_next_record(&mut self) -> crate::Result<Option<Record>> {
-        let mut header = [0; 4];
-
-        let mut counter = CountingReader::new(&mut self.reader);
-
-        // Decode header
-        let mut reader = ChecksummedReader::new(&mut counter);
-
-        match reader.read_exact(&mut header) {
-            Ok(()) => {}
-            Err(error) if error.kind() == std::io::ErrorKind::UnexpectedEof => {
-                return Ok(None);
-            }
-            Err(error) => return Err(error.into()),
-        }
-
-        // Fragments are preallocated, so the unwritten tail is zero-filled.
-        if header == [0; 4] {
-            return Ok(None);
-        }
-
-        if header != HEADER {
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::InvalidData,
-                "invalid WAL record header",
-            )
-            .into());
-        }
-
-        let seqno = if self.item_count == 0 {
-            reader.read_u64::<LE>().inspect(|seqno| {
-                self.base_seqno = *seqno;
-            })?
-        } else {
-            reader.read_u64_varint()? + self.base_seqno
-        };
-
-        let expected_hash = reader.read_u32::<LE>()?;
-
-        let payload_len = reader
-            .read_u64_varint()?
-            .try_into()
-            .expect("should fit into usize");
-
-        #[expect(
-            clippy::cast_possible_truncation,
-            reason = "we purposefully only use the lower 16 bits of the hash"
-        )]
-        let checksum = reader.checksum() as u16;
-
-        let counter = reader.into_inner();
-
-        {
-            let expected_header_checksum = counter.read_u16::<LE>()?;
-
-            if checksum != expected_header_checksum {
-                return Err(std::io::Error::new(
-                    std::io::ErrorKind::InvalidData,
-                    "WAL record checksum mismatch",
-                )
-                .into());
-            }
-        }
-
-        let mut payload = vec![0; payload_len];
-        counter.read_exact(&mut payload)?;
-
-        let mut hasher = xxhash_rust::xxh3::Xxh3Default::default();
-        hasher.write(&payload);
-
-        #[expect(
-            clippy::cast_possible_truncation,
-            reason = "we purposefully only use the lower 32 bits of the hash"
-        )]
-        if hasher.digest() as u32 != expected_hash {
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::InvalidData,
-                "WAL record checksum mismatch",
-            )
-            .into());
-        }
-
-        self.item_count += 1;
-        self.highest_seqno = seqno;
-        self.last_valid_pos += counter.count;
-
-        Ok(Some(Record {
-            payload,
-            seqno,
-            fragment_id: self.id,
-        }))
-    }
-}
-
-impl Iterator for FragmentIter {
-    type Item = crate::Result<Record>;
-
-    fn next(&mut self) -> Option<Self::Item> {
-        self.decode_next_record().transpose()
-    }
-}
-
-/// WAL recovery
-pub struct Recovery {
-    path: PathBuf,
-    current_fragment: FragmentId,
-    highest_seqno: Option<SeqNo>,
-    last_valid_pos: u64,
-    base_seqno: u64,
-}
-
-// TODO: error handling
-#[allow(clippy::unwrap_used)]
-fn extract_fragment_id(dirent: &DirEntry) -> FragmentId {
-    let filename = dirent.file_name();
-    let s = filename.to_str().unwrap();
-    let s = s.strip_suffix(".wal").unwrap();
-    s.parse().unwrap()
-}
-
-impl Recovery {
-    /// Converts the recovery into a `Wal`.
-    ///
-    /// # Errors
-    ///
-    /// Errors if an I/O error occurred.
-    pub fn into_writer(self) -> crate::Result<Wal> {
-        Ok(Wal {
-            writer: {
-                let path = format_wal_fragment_name(&self.path, self.current_fragment);
-                eprintln!(
-                    "Restoring active fragment as writer: {} @ 0x{:X}",
-                    path.display(),
-                    self.last_valid_pos,
-                );
-                let mut file = OpenOptions::new().write(true).open(&path)?;
-                file.set_len(self.last_valid_pos)?;
-                if self.last_valid_pos < PREALLOCATED_BYTES {
-                    file.set_len(PREALLOCATED_BYTES)?;
-                }
-                file.seek(std::io::SeekFrom::Start(self.last_valid_pos))?;
-                file.sync_all()?;
-                BufWriter::new(file)
-            },
-            current_fragment: self.current_fragment,
-            path: self.path,
-            seqno: self.highest_seqno.map(|x| x + 1).unwrap_or_default(),
-            active_size: self.last_valid_pos, // TODO: should be the as --------v | need to truncate file
-            base_seqno: self.base_seqno,
-        })
-    }
-
-    /// Replays the WAL.
-    ///
-    /// # Errors
-    ///
-    /// Errors if an I/O error occurred.
-    pub fn replay(
-        mut self,
-        mut f: impl FnMut(&mut FragmentIter) -> crate::Result<()>,
-    ) -> crate::Result<Wal> {
-        let mut fragment_paths = std::fs::read_dir(&self.path)?
-            .filter_map(|dirent| match dirent {
-                Ok(dirent) => {
-                    if dirent
-                        .path()
-                        .as_os_str()
-                        .to_string_lossy()
-                        .ends_with(".wal")
-                    {
-                        Some(Ok(dirent))
-                    } else {
-                        None
-                    }
-                }
-                Err(e) => Some(Err(e)),
-            })
-            .collect::<std::result::Result<Vec<_>, _>>()?;
-
-        fragment_paths.sort_by(|a, b| {
-            let a_id = extract_fragment_id(a);
-            let b_id = extract_fragment_id(b);
-            a_id.cmp(&b_id)
-        });
-        eprintln!(
-            "Recovered {} WAL fragments: {:#?}",
-            fragment_paths.len(),
-            fragment_paths,
-        );
-
-        self.current_fragment = fragment_paths.len() as u64 - 1;
-
-        for fragment in fragment_paths.into_iter().map(|dirent| {
-            let id = extract_fragment_id(&dirent);
-            eprintln!("Opening fragment #{id}");
-            FragmentIter::new(dirent.path(), id)
-        }) {
-            let mut fragment = fragment?;
-            f(&mut fragment)?;
-
-            // TODO: handle error
-            assert!(fragment.next().is_none(), "Fragment was not fully replayed",);
-
-            if let Some(seqno) = fragment.get_highest_seqno() {
-                self.highest_seqno = Some(seqno);
-            }
-
-            self.last_valid_pos = fragment.last_valid_pos();
-            self.base_seqno = fragment.base_seqno();
-        }
-
-        self.into_writer()
-    }
-}
-
 /// A file-based write-ahead log
 pub struct Wal {
     path: PathBuf,
@@ -404,6 +103,8 @@ pub struct Wal {
     active_size: u64,
 
     base_seqno: u64,
+
+    sealed_fragments: VecDeque<FragmentId>,
 }
 
 fn format_wal_fragment_name(path: &Path, id: FragmentId) -> PathBuf {
@@ -448,6 +149,7 @@ impl Wal {
             seqno: SeqNo::default(),
             active_size: 0,
             base_seqno: 0,
+            sealed_fragments: VecDeque::new(),
         })
     }
 
@@ -455,6 +157,10 @@ impl Wal {
     #[must_use]
     pub fn active_fragment_size(&self) -> u64 {
         self.active_size
+    }
+
+    pub fn sealed_fragment_count(&self) -> usize {
+        self.sealed_fragments.len()
     }
 
     /// Rotates the WAL to a new fragment.
@@ -475,6 +181,8 @@ impl Wal {
             fsync_directory(path.parent().expect("should have parent"))?;
             BufWriter::new(file)
         };
+
+        self.sealed_fragments.push_back(self.current_fragment);
 
         self.current_fragment += 1;
         self.active_size = 0;
@@ -550,7 +258,7 @@ impl Wal {
         counter.write_all(payload)?;
 
         self.seqno += 1;
-        self.active_size += counter.count;
+        self.active_size += counter.count() as u64;
 
         Ok(())
     }
@@ -594,6 +302,7 @@ mod tests {
     use test_log::test;
 
     use super::*;
+    use crate::recovery::FragmentIter;
     use crate::DurabilityLevel::SyncAll;
 
     #[test]
