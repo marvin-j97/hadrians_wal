@@ -139,8 +139,10 @@ name = "hadrians_wal"
 version = "0.0.1"
 dependencies = [
  "byteorder-lite",
+ "log",
  "tempfile",
  "test-log",
+ "varint-rs",
  "xxhash-rust",
 ]
 
@@ -421,6 +423,12 @@ name = "valuable"
 version = "0.1.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "ba73ea9cf16a25df0c8caa16c51acb937d5712a8429db78a3ee29d5dcacd3a65"
+
+[[package]]
+name = "varint-rs"
+version = "2.2.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "bfa6c38708f6257f1ec2ca7e5a11f9bbf58a27d7060078b6b333624968183d96"
 
 [[package]]
 name = "windows-link"
