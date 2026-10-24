@@ -14,7 +14,9 @@
 #![warn(clippy::multiple_crate_versions)]
 #![cfg_attr(docsrs, feature(doc_cfg))]
 
+mod checksum;
 mod error;
+mod file;
 
 use std::fs::{DirEntry, File, OpenOptions};
 use std::hash::Hasher;
@@ -23,11 +25,22 @@ use std::path::{Path, PathBuf};
 
 use byteorder::{ReadBytesExt, WriteBytesExt, LE};
 pub use error::{Error, Result};
+use varint_rs::{VarintReader, VarintWriter};
 
-type FragmentId = u64;
-type SeqNo = u64;
+use crate::checksum::{ChecksummedReader, ChecksummedWriter};
+use crate::file::fsync_directory;
 
-const TRAILER: [u8; 4] = *b"HWAL";
+/// Fragment ID
+///
+/// Monotonically increasing
+pub type FragmentId = u64;
+
+/// WAL sequence number
+///
+/// Monotonically increasing
+pub type SeqNo = u64;
+
+const HEADER: [u8; 4] = [b'H', b'W', 0x0, 0x0];
 const PREALLOCATED_BYTES: u64 = 32 * 1_024 * 1_024; // 32 MiB
 
 /// Possible durability levels when flushing
@@ -50,6 +63,7 @@ pub enum DurabilityLevel {
 pub struct Record {
     payload: Vec<u8>,
     seqno: SeqNo,
+    fragment_id: FragmentId,
 }
 
 impl Record {
@@ -57,6 +71,12 @@ impl Record {
     #[must_use]
     pub fn seqno(&self) -> SeqNo {
         self.seqno
+    }
+
+    /// Returns the ID of the fragment this record is contained in.
+    #[must_use]
+    pub fn fragment_id(&self) -> FragmentId {
+        self.fragment_id
     }
 
     /// Returns the user payload.
@@ -85,6 +105,29 @@ impl<R: Read> CountingReader<R> {
     }
 }
 
+struct CountingWriter<W: Write> {
+    inner: W,
+    count: u64,
+}
+
+impl<W: Write> Write for CountingWriter<W> {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        let n = self.inner.write(buf)?;
+        self.count += n as u64;
+        Ok(n)
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        self.inner.flush()
+    }
+}
+
+impl<W: Write> CountingWriter<W> {
+    pub fn new(inner: W) -> Self {
+        Self { inner, count: 0 }
+    }
+}
+
 /// A WAL fragment
 pub struct FragmentIter {
     id: FragmentId,
@@ -92,6 +135,7 @@ pub struct FragmentIter {
     highest_seqno: u64,
     item_count: usize,
     last_valid_pos: u64,
+    base_seqno: u64,
 }
 
 impl FragmentIter {
@@ -104,6 +148,7 @@ impl FragmentIter {
             highest_seqno: 0,
             item_count: 0,
             last_valid_pos: 0,
+            base_seqno: 0,
         })
     }
 
@@ -131,12 +176,19 @@ impl FragmentIter {
         }
     }
 
+    fn base_seqno(&self) -> u64 {
+        self.base_seqno
+    }
+
     fn decode_next_record(&mut self) -> crate::Result<Option<Record>> {
         let mut header = [0; 4];
 
         let mut counter = CountingReader::new(&mut self.reader);
 
-        match counter.read_exact(&mut header) {
+        // Decode header
+        let mut reader = ChecksummedReader::new(&mut counter);
+
+        match reader.read_exact(&mut header) {
             Ok(()) => {}
             Err(error) if error.kind() == std::io::ErrorKind::UnexpectedEof => {
                 return Ok(None);
@@ -149,7 +201,7 @@ impl FragmentIter {
             return Ok(None);
         }
 
-        if header != [b'H', b'W', 0x0, 0x0] {
+        if header != HEADER {
             return Err(std::io::Error::new(
                 std::io::ErrorKind::InvalidData,
                 "invalid WAL record header",
@@ -157,38 +209,52 @@ impl FragmentIter {
             .into());
         }
 
-        let seqno = counter.read_u64::<LE>()?;
+        let seqno = if self.item_count == 0 {
+            reader.read_u64::<LE>().inspect(|seqno| {
+                self.base_seqno = *seqno;
+            })?
+        } else {
+            reader.read_u64_varint()? + self.base_seqno
+        };
 
-        let hash_type = counter.read_u8()?;
+        let expected_hash = reader.read_u32::<LE>()?;
 
-        if hash_type != 0x0 {
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::InvalidData,
-                "unsupported WAL hash type",
-            )
-            .into());
+        let payload_len = reader
+            .read_u64_varint()?
+            .try_into()
+            .expect("should fit into usize");
+
+        #[expect(
+            clippy::cast_possible_truncation,
+            reason = "we purposefully only use the lower 16 bits of the hash"
+        )]
+        let checksum = reader.checksum() as u16;
+
+        let counter = reader.into_inner();
+
+        {
+            let expected_header_checksum = counter.read_u16::<LE>()?;
+
+            if checksum != expected_header_checksum {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    "WAL record checksum mismatch",
+                )
+                .into());
+            }
         }
 
-        let expected_hash = counter.read_u64::<LE>()?;
-        let payload_size = counter.read_u32::<LE>()? as usize;
-        let mut payload = vec![0; payload_size];
+        let mut payload = vec![0; payload_len];
         counter.read_exact(&mut payload)?;
-
-        let mut trailer = [0; 4];
-        counter.read_exact(&mut trailer)?;
-
-        if trailer != TRAILER {
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::InvalidData,
-                "invalid WAL record trailer",
-            )
-            .into());
-        }
 
         let mut hasher = xxhash_rust::xxh3::Xxh3Default::default();
         hasher.write(&payload);
 
-        if hasher.digest() != expected_hash {
+        #[expect(
+            clippy::cast_possible_truncation,
+            reason = "we purposefully only use the lower 32 bits of the hash"
+        )]
+        if hasher.digest() as u32 != expected_hash {
             return Err(std::io::Error::new(
                 std::io::ErrorKind::InvalidData,
                 "WAL record checksum mismatch",
@@ -198,10 +264,13 @@ impl FragmentIter {
 
         self.item_count += 1;
         self.highest_seqno = seqno;
-
         self.last_valid_pos += counter.count;
 
-        Ok(Some(Record { payload, seqno }))
+        Ok(Some(Record {
+            payload,
+            seqno,
+            fragment_id: self.id,
+        }))
     }
 }
 
@@ -219,6 +288,7 @@ pub struct Recovery {
     current_fragment: FragmentId,
     highest_seqno: Option<SeqNo>,
     last_valid_pos: u64,
+    base_seqno: u64,
 }
 
 // TODO: error handling
@@ -251,12 +321,14 @@ impl Recovery {
                     file.set_len(PREALLOCATED_BYTES)?;
                 }
                 file.seek(std::io::SeekFrom::Start(self.last_valid_pos))?;
+                file.sync_all()?;
                 BufWriter::new(file)
             },
             current_fragment: self.current_fragment,
             path: self.path,
             seqno: self.highest_seqno.map(|x| x + 1).unwrap_or_default(),
             active_size: self.last_valid_pos, // TODO: should be the as --------v | need to truncate file
+            base_seqno: self.base_seqno,
         })
     }
 
@@ -316,6 +388,7 @@ impl Recovery {
             }
 
             self.last_valid_pos = fragment.last_valid_pos();
+            self.base_seqno = fragment.base_seqno();
         }
 
         self.into_writer()
@@ -329,6 +402,8 @@ pub struct Wal {
     current_fragment: FragmentId,
     seqno: SeqNo,
     active_size: u64,
+
+    base_seqno: u64,
 }
 
 fn format_wal_fragment_name(path: &Path, id: FragmentId) -> PathBuf {
@@ -343,6 +418,7 @@ impl Wal {
             current_fragment: 0,
             highest_seqno: None,
             last_valid_pos: 0,
+            base_seqno: 0,
         }
     }
 
@@ -356,9 +432,14 @@ impl Wal {
     pub fn create(path: impl AsRef<Path>) -> crate::Result<Self> {
         let path = std::path::absolute(path.as_ref()).expect("path should be valid");
 
-        let file = File::create_new(format_wal_fragment_name(&path, FragmentId::default()))?;
-        file.set_len(PREALLOCATED_BYTES)?;
-        let writer = BufWriter::new(file);
+        let writer = {
+            let file = File::create_new(format_wal_fragment_name(&path, FragmentId::default()))?;
+            file.set_len(PREALLOCATED_BYTES)?;
+            file.sync_all()?;
+            BufWriter::new(file)
+        };
+
+        fsync_directory(path.parent().expect("should have parent"))?;
 
         Ok(Self {
             path,
@@ -366,6 +447,7 @@ impl Wal {
             current_fragment: 1,
             seqno: SeqNo::default(),
             active_size: 0,
+            base_seqno: 0,
         })
     }
 
@@ -389,6 +471,8 @@ impl Wal {
             let path = format_wal_fragment_name(&self.path, self.current_fragment);
             let file = File::create(&path)?;
             file.set_len(PREALLOCATED_BYTES)?;
+            file.sync_all()?;
+            fsync_directory(path.parent().expect("should have parent"))?;
             BufWriter::new(file)
         };
 
@@ -404,35 +488,69 @@ impl Wal {
     ///
     /// Errors if an I/O error occurred.
     pub fn append(&mut self, payload: &[u8]) -> crate::Result<()> {
-        // Write WAL header
-        self.writer.write_all(&[b'H', b'W', 0x0, 0x0])?;
-        self.writer.write_u64::<LE>(self.seqno)?;
+        // WAL record frame format (integers are little-endian):
+        //
+        // +------------+--------+-----------+--------------+-------------+---------+
+        // | header     | seqno  | -         | payload hash | payload len | payload |
+        // | 4 bytes    | ?      |           | 4 bytes      | ? bytes     | N bytes |
+        // +------------+--------+-----------+--------------+-------------+---------+
+        // | "HW\0\0"   | ???    | -         | u32          | ?           | bytes   |
+        // +------------+--------+-----------+--------------+-------------+---------+
 
-        // Write payload + hash
-        self.writer.write_u8(0x0)?;
-        self.writer.write_u64::<LE>({
-            let mut h = xxhash_rust::xxh3::Xxh3Default::default();
-            h.write(payload);
-            h.digest()
-        })?;
-        self.writer.write_u32::<LE>(
-            payload
-                .len()
-                .try_into()
-                .map_err(|_| crate::Error::PayloadLimitExceeded)?,
-        )?;
-        self.writer.write_all(payload)?;
-        self.writer.write_all(&TRAILER)?;
+        // 36 byte values:
+        //
+        // initial: 28816
+        // | header     | seqno  | hash type | payload hash | payload len | payload | trailer  |
+        // | 4 bytes    | 8      | 1 byte    | 4 bytes      | 4 bytes     | N bytes | 2 bytes  |
+        //
+        // move hash type into header: 28328
+        //
+        // change payload len to u64 varint: 26860
+        //
+        // change seqno format: 24404
+
+        let mut counter = CountingWriter::new(&mut self.writer);
+
+        // Write WAL header
+        let checksum = {
+            let mut writer = ChecksummedWriter::new(&mut counter);
+
+            writer.write_all(&HEADER)?;
+
+            if self.active_size == 0 {
+                writer.write_u64::<LE>(self.seqno)?;
+                self.base_seqno = self.seqno;
+            } else {
+                writer.write_u64_varint(self.seqno - self.base_seqno)?;
+            }
+
+            #[expect(
+                clippy::cast_possible_truncation,
+                reason = "we purposefully only use the lower 32 bits of the hash"
+            )]
+            writer.write_u32::<LE>({
+                let mut h = xxhash_rust::xxh3::Xxh3Default::default();
+                h.write(payload);
+
+                h.digest() as u32
+            })?;
+            writer.write_u64_varint(payload.len() as u64)?;
+
+            #[expect(
+                clippy::cast_possible_truncation,
+                reason = "we purposefully only use the lower 16 bits of the hash"
+            )]
+            {
+                writer.checksum() as u16
+            }
+        };
+        counter.write_u16::<LE>(checksum)?;
+
+        // Write payload
+        counter.write_all(payload)?;
 
         self.seqno += 1;
-
-        self.active_size += 4 // Header
-            + std::mem::size_of::<u64>() as u64 // Seqno
-            + 1 // Hash byte
-            + std::mem::size_of::<u64>() as u64 // Payload hash
-            + std::mem::size_of::<u32>() as u64 // Payload size
-            + payload.len() as u64 // Payload
-            + 4; // Trailer
+        self.active_size += counter.count;
 
         Ok(())
     }
@@ -454,8 +572,16 @@ impl Wal {
     }
 
     /// Prunes WAL fragments.
-    pub fn prune(&mut self, f: impl Fn() -> bool) -> crate::Result<()> {
-        todo!()
+    pub fn prune(&mut self, f: impl Fn(FragmentId) -> bool) -> crate::Result<()> {
+        // TODO: track sealed (non-active) fragments, and delete by closure
+        //
+        // HOWEVER: we may not create gaps in the sequence of fragments
+        // TODO: so if we have [1,2,3], and we delete 2; we must also delete 1
+        // TODO: so maybe use something like take_while or something here, and delete up
+        // to the last index that matches
+        //
+        // TODO: create unit tests that clean up sealed fragments
+        todo!();
     }
 }
 
@@ -602,13 +728,17 @@ mod tests {
 
             let mut wal = recovery.replay(|fragment| {
                 for record in fragment {
-                    recovered.push(record?.payload().to_vec());
+                    let record = record?;
+                    recovered.push((record.seqno(), record.payload().to_vec()));
                 }
                 Ok(())
             })?;
 
             assert_eq!(
-                [b"hello world!".to_vec(), b"see you world!".to_vec()],
+                [
+                    (0, b"hello world!".to_vec()),
+                    (1, b"see you world!".to_vec()),
+                ],
                 &*recovered,
                 "should have recovered both records",
             );
@@ -625,22 +755,82 @@ mod tests {
 
             recovery.replay(|fragment| {
                 for record in fragment {
-                    recovered.push(record?.payload().to_vec());
+                    let record = record?;
+                    recovered.push((record.seqno(), record.payload().to_vec()));
                 }
                 Ok(())
             })?;
 
             assert_eq!(
                 [
-                    b"hello world!".to_vec(),
-                    b"see you world!".to_vec(),
-                    b"1234".to_vec(),
-                    b"5678".to_vec()
+                    (0, b"hello world!".to_vec()),
+                    (1, b"see you world!".to_vec()),
+                    (2, b"1234".to_vec()),
+                    (3, b"5678".to_vec()),
                 ],
                 &*recovered,
                 "should have recovered both records",
             );
         }
+
+        Ok(())
+    }
+
+    #[test]
+    fn wal_detects_gap_after_first_fragment_is_truncated() -> crate::Result<()> {
+        let dir = tempdir()?;
+
+        let first_fragment_size = {
+            let mut wal = Wal::create(dir.path())?;
+            wal.append(b"1")?;
+            wal.append(b"2")?;
+            let first_fragment_size = wal.active_fragment_size();
+            wal.append(b"3")?;
+            wal.rotate()?;
+            wal.append(b"4")?;
+            wal.append(b"5")?;
+            wal.flush(SyncAll)?;
+
+            first_fragment_size
+        };
+
+        // Overwrite the first segment to create a gap in the sequence numbers
+        {
+            let first_fragment = OpenOptions::new()
+                .write(true)
+                .open(dir.path().join("0.wal"))?;
+            first_fragment.set_len(first_fragment_size)?;
+            first_fragment.sync_all()?;
+        }
+
+        let mut seqnos = Vec::new();
+        let mut expected = Option::<SeqNo>::None;
+        let mut found_gap = false;
+
+        Wal::recover(dir.path()).replay(|fragment| {
+            for record in fragment {
+                let seqno = record?.seqno();
+
+                match expected {
+                    Some(s) => {
+                        if seqno == s {
+                            expected = Some(seqno + 1);
+                        } else {
+                            found_gap = true;
+                        }
+                    }
+                    None => {
+                        expected = Some(seqno + 1);
+                    }
+                }
+
+                seqnos.push(seqno);
+            }
+            Ok(())
+        })?;
+
+        assert_eq!(seqnos, vec![0, 1, 3, 4]);
+        assert!(found_gap, "must have found a gap");
 
         Ok(())
     }
