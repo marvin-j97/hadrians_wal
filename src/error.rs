@@ -13,6 +13,9 @@ pub enum Error {
     /// A gap in the sequence number was detected,
     /// implying a WAL record is missing
     SequenceGap(SeqNo),
+
+    /// WAL contents are corrupted
+    Corrupted,
 }
 
 impl From<std::io::Error> for Error {
@@ -26,6 +29,7 @@ impl std::fmt::Display for Error {
         match self {
             Self::Io(e) => write!(f, "{e:?}"),
             Self::SequenceGap(s) => write!(f, "SequenceGap({s})"),
+            Self::Corrupted => write!(f, "Corrupted"),
         }
     }
 }
@@ -34,7 +38,7 @@ impl std::error::Error for Error {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
             Self::Io(e) => Some(e),
-            Self::SequenceGap(_) => None,
+            Self::SequenceGap(_) | Self::Corrupted => None,
         }
     }
 }

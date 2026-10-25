@@ -346,7 +346,7 @@ impl Recovery {
             writer: {
                 let path = format_wal_fragment_name(&self.path, self.current_fragment);
 
-                eprintln!(
+                log::trace!(
                     "Restoring active fragment as writer: {} @ 0x{:X}",
                     path.display(),
                     self.last_valid_pos,
