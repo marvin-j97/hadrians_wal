@@ -1,35 +1,47 @@
+// Copyright (c) 2026-present, fjall-rs
+// This source code is licensed under both the Apache 2.0 and MIT License
+// (found in the LICENSE-* files in the repository)
+
 use std::collections::VecDeque;
 use std::fs::{DirEntry, File, OpenOptions};
 use std::hash::Hasher;
 use std::io::{BufReader, BufWriter, Read, Seek};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use byteorder::{ReadBytesExt, LE};
 use varint_rs::VarintReader;
 
+use crate::builder::{NameStrategy, Options};
 use crate::checksum::ChecksummedReader;
 use crate::io::CountingReader;
 use crate::record::Record;
-use crate::{format_wal_fragment_name, FragmentId, SeqNo, Wal, HEADER, PREALLOCATED_BYTES};
+use crate::{FragmentId, SeqNo, Wal, HEADER};
 
 struct Replay {
     path: PathBuf,
     fragments: VecDeque<FragmentId>,
     inner: Option<FragmentIter>,
+    name_strategy: Arc<dyn NameStrategy>,
 }
 
 impl Replay {
-    pub fn new(path: PathBuf, mut fragments: VecDeque<FragmentId>) -> crate::Result<Self> {
+    pub fn new(
+        path: PathBuf,
+        mut fragments: VecDeque<FragmentId>,
+        name_strategy: Arc<dyn NameStrategy>,
+    ) -> crate::Result<Self> {
         let id = fragments
             .pop_front()
             .expect("should have at least one fragment");
 
-        let inner = Some(FragmentIter::new(&path, id)?);
+        let inner = Some(FragmentIter::new(&path, id, &*name_strategy)?);
 
         Ok(Self {
             path,
             fragments,
             inner,
+            name_strategy,
         })
     }
 }
@@ -51,7 +63,9 @@ impl Iterator for Replay {
             // TODO: handle error
             let prev = std::mem::replace(
                 &mut self.inner,
-                next_id.map(|id| FragmentIter::new(&self.path, id).expect("fix")),
+                next_id.map(|id| {
+                    FragmentIter::new(&self.path, id, &*self.name_strategy).expect("fix")
+                }),
             )
             .expect("should exist");
 
@@ -71,8 +85,12 @@ pub struct FragmentIter {
 }
 
 impl FragmentIter {
-    pub(crate) fn new(path: &Path, id: FragmentId) -> crate::Result<Self> {
-        let path = format_wal_fragment_name(path, id);
+    pub(crate) fn new(
+        path: &Path,
+        id: FragmentId,
+        name_strategy: &dyn NameStrategy,
+    ) -> crate::Result<Self> {
+        let path = name_strategy.fmt(path, id);
 
         log::trace!("Opening fragment reader at {}", path.display());
         let file = File::open(path)?;
@@ -217,27 +235,18 @@ pub struct Recovery {
     replay: Replay,
 
     expected_seqno: Option<SeqNo>,
+
+    opts: Options,
 }
 
-// TODO: error handling
-#[allow(clippy::unwrap_used)]
-fn extract_fragment_id(dirent: &DirEntry) -> FragmentId {
-    let filename = dirent.file_name();
-    let s = filename.to_str().unwrap();
-    let s = s.strip_suffix(".wal").unwrap();
-    s.parse().unwrap()
-}
-
-fn collect_fragment_files(path: &Path) -> crate::Result<Vec<DirEntry>> {
+fn collect_fragment_files(
+    path: &Path,
+    name_strategy: &dyn NameStrategy,
+) -> crate::Result<Vec<DirEntry>> {
     let mut fragment_paths = std::fs::read_dir(path)?
         .filter_map(|dirent| match dirent {
             Ok(dirent) => {
-                if dirent
-                    .path()
-                    .as_os_str()
-                    .to_string_lossy()
-                    .ends_with(".wal")
-                {
+                if name_strategy.is_wal_file(&dirent) {
                     Some(Ok(dirent))
                 } else {
                     None
@@ -248,8 +257,8 @@ fn collect_fragment_files(path: &Path) -> crate::Result<Vec<DirEntry>> {
         .collect::<std::result::Result<Vec<_>, _>>()?;
 
     fragment_paths.sort_by(|a, b| {
-        let a_id = extract_fragment_id(a);
-        let b_id = extract_fragment_id(b);
+        let a_id = name_strategy.extract_id(&a.file_name());
+        let b_id = name_strategy.extract_id(&b.file_name());
         a_id.cmp(&b_id)
     });
 
@@ -301,24 +310,27 @@ impl Iterator for Recovery {
 }
 
 impl Recovery {
-    pub(crate) fn new(path: PathBuf) -> crate::Result<Self> {
+    pub(crate) fn new(path: PathBuf, opts: Options) -> crate::Result<Self> {
         log::debug!("Initializing WAL recovery at {}", path.display());
 
-        let fragment_paths = collect_fragment_files(&path)?;
+        let name_strategy = &opts.name_strategy;
+
+        let fragment_paths = collect_fragment_files(&path, &**name_strategy)?;
 
         let replay = Replay::new(
             path.clone(),
             fragment_paths
                 .iter()
-                .map(extract_fragment_id)
+                .map(|dirent| name_strategy.extract_id(&dirent.file_name()))
                 .collect::<VecDeque<_>>(),
+            name_strategy.clone(),
         )?;
 
         Ok(Self {
             path,
             current_fragment: fragment_paths
                 .last()
-                .map(extract_fragment_id)
+                .map(|dirent| name_strategy.extract_id(&dirent.file_name()))
                 .unwrap_or_default(),
             highest_seqno: None,
             last_valid_pos: 0,
@@ -327,12 +339,14 @@ impl Recovery {
             sealed_fragments: fragment_paths
                 .iter()
                 .take(fragment_paths.len().saturating_sub(1))
-                .map(extract_fragment_id)
+                .map(|dirent| name_strategy.extract_id(&dirent.file_name()))
                 .collect::<VecDeque<_>>(),
 
             replay,
 
             expected_seqno: None,
+
+            opts,
         })
     }
 
@@ -344,7 +358,10 @@ impl Recovery {
     pub fn into_writer(self) -> crate::Result<Wal> {
         Ok(Wal {
             writer: {
-                let path = format_wal_fragment_name(&self.path, self.current_fragment);
+                let path = self
+                    .opts
+                    .name_strategy
+                    .fmt(&self.path, self.current_fragment);
 
                 log::trace!(
                     "Restoring active fragment as writer: {} @ 0x{:X}",
@@ -353,10 +370,12 @@ impl Recovery {
                 );
 
                 let mut file = OpenOptions::new().write(true).open(&path)?;
+
+                log::trace!("Truncating active fragment to {}", self.last_valid_pos);
                 file.set_len(self.last_valid_pos)?;
 
-                if self.last_valid_pos < PREALLOCATED_BYTES {
-                    file.set_len(PREALLOCATED_BYTES)?;
+                if self.last_valid_pos < self.opts.preallocation_bytes {
+                    file.set_len(self.opts.preallocation_bytes)?;
                 }
 
                 file.seek(std::io::SeekFrom::Start(self.last_valid_pos))?;
@@ -370,6 +389,8 @@ impl Recovery {
             active_size: self.last_valid_pos,
             base_seqno: self.base_seqno,
             sealed_fragments: self.sealed_fragments,
+
+            opts: self.opts,
         })
     }
 }

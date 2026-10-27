@@ -43,6 +43,7 @@
 #![warn(clippy::multiple_crate_versions)]
 #![cfg_attr(docsrs, feature(doc_cfg))]
 
+mod builder;
 mod checksum;
 mod error;
 mod file;
@@ -50,16 +51,21 @@ mod io;
 mod record;
 mod recovery;
 
+#[cfg(test)]
+mod tests;
+
 use std::collections::VecDeque;
 use std::fs::File;
 use std::hash::Hasher;
 use std::io::{BufWriter, Write};
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 
 use byteorder::{WriteBytesExt, LE};
 pub use error::{Error, Result};
 use varint_rs::VarintWriter;
 
+use crate::builder::Options;
+pub use crate::builder::{Builder, DefaultNameStrategy, NameStrategy};
 use crate::checksum::ChecksummedWriter;
 use crate::file::fsync_directory;
 use crate::io::CountingWriter;
@@ -76,7 +82,6 @@ pub type FragmentId = u64;
 pub type SeqNo = u64;
 
 const HEADER: [u8; 4] = [b'H', b'W', 0x0, 0x0];
-const PREALLOCATED_BYTES: u64 = 32 * 1_024 * 1_024; // 32 MiB
 
 /// Possible durability levels when flushing
 #[derive(Clone, Copy)]
@@ -96,49 +101,45 @@ pub enum DurabilityLevel {
 /// A file-based write-ahead log
 pub struct Wal {
     path: PathBuf,
+    opts: Options,
+
     writer: BufWriter<File>,
+
     current_fragment: FragmentId,
+    sealed_fragments: VecDeque<FragmentId>,
+
     seqno: SeqNo,
     active_size: u64,
-
     base_seqno: u64,
-
-    sealed_fragments: VecDeque<FragmentId>,
-}
-
-fn format_wal_fragment_name(path: &Path, id: FragmentId) -> PathBuf {
-    path.join(format!("{id}.wal"))
 }
 
 impl Wal {
-    /// Prepares a WAL recovery.
-    ///
-    /// # Errors
-    ///
-    /// Errors if an I/O error occurred.
-    pub fn recover(path: impl AsRef<Path>) -> crate::Result<Recovery> {
-        let path = std::path::absolute(path.as_ref()).expect("path should be valid");
-        Recovery::new(path)
+    /// Creates a new WAL builder.
+    #[must_use]
+    pub fn builder() -> Builder {
+        Builder::default()
     }
-
-    // TODO: On unix, fsync parent folder
 
     /// Creates a new WAL, failing if it conflicts with existing data.
     ///
     /// # Errors
     ///
     /// Errors if an I/O error occurred.
-    pub fn create(path: impl AsRef<Path>) -> crate::Result<Self> {
-        let path = std::path::absolute(path.as_ref()).expect("path should be valid");
+    pub(crate) fn create(path: PathBuf, opts: Options) -> crate::Result<Self> {
         log::debug!("Creating WAL at {}", path.display());
 
         let writer = {
-            let file = File::create_new(format_wal_fragment_name(&path, FragmentId::default()))?;
-            file.set_len(PREALLOCATED_BYTES)?;
+            let file = File::create_new(opts.name_strategy.fmt(&path, FragmentId::default()))?;
+
+            if opts.preallocation_bytes > 0 {
+                file.set_len(opts.preallocation_bytes)?;
+            }
             file.sync_all()?;
+
             BufWriter::new(file)
         };
 
+        #[expect(clippy::expect_used)]
         fsync_directory(path.parent().expect("should have parent"))?;
 
         Ok(Self {
@@ -149,6 +150,7 @@ impl Wal {
             active_size: 0,
             base_seqno: 0,
             sealed_fragments: VecDeque::new(),
+            opts,
         })
     }
 
@@ -164,23 +166,50 @@ impl Wal {
         self.sealed_fragments.len()
     }
 
+    /// Returns the disk usage of the WAL.
+    ///
+    /// # Errors
+    ///
+    /// Errors if an I/O error occurred.
+    pub fn disk_usage(&self) -> crate::Result<u64> {
+        let mut size = self.active_fragment_size();
+
+        for &id in &self.sealed_fragments {
+            let fsize = std::fs::File::open(self.opts.name_strategy.fmt(&self.path, id))?
+                .metadata()?
+                .len();
+
+            size += fsize;
+        }
+
+        Ok(size)
+    }
+
     /// Rotates the WAL to a new fragment.
     ///
     /// # Errors
     ///
     /// Errors if an I/O error occurred.
-    pub fn rotate(&mut self) -> crate::Result<()> {
+    pub fn rotate(&mut self) -> crate::Result<PathBuf> {
         log::trace!("Rotating active WAL fragment #{}", self.current_fragment);
 
         self.flush(DurabilityLevel::SyncAll)?;
 
         let next_fragment = self.current_fragment + 1;
+        let new_path = self.opts.name_strategy.fmt(&self.path, next_fragment);
+
         self.writer = {
-            let path = format_wal_fragment_name(&self.path, next_fragment);
-            let file = File::create(&path)?;
-            file.set_len(PREALLOCATED_BYTES)?;
+            let file = File::create(&new_path)?;
+
+            if self.opts.preallocation_bytes > 0 {
+                file.set_len(self.opts.preallocation_bytes)?;
+            }
+
             file.sync_all()?;
-            fsync_directory(path.parent().expect("should have parent"))?;
+
+            #[expect(clippy::expect_used, clippy::missing_panics_doc)]
+            fsync_directory(new_path.parent().expect("should have parent"))?;
+
             BufWriter::new(file)
         };
 
@@ -193,7 +222,7 @@ impl Wal {
             self.current_fragment,
         );
 
-        Ok(())
+        Ok(new_path)
     }
 
     /// Adds a new WAL record.
@@ -298,321 +327,12 @@ impl Wal {
 
             log::trace!("Removing sealed WAL fragment #{fragment_id}");
 
-            std::fs::remove_file(format_wal_fragment_name(&self.path, fragment_id))?;
+            std::fs::remove_file(self.opts.name_strategy.fmt(&self.path, fragment_id))?;
             fsync_directory(&self.path)?;
 
             self.sealed_fragments.pop_front();
         }
 
         Ok(())
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use std::fs::OpenOptions;
-    use std::io::{Seek, SeekFrom, Write};
-
-    use tempfile::tempdir;
-    use test_log::test;
-
-    use super::*;
-    use crate::recovery::FragmentIter;
-    use crate::DurabilityLevel::SyncAll;
-
-    #[test]
-    fn decoder_reads_record_and_stops_at_eof() -> crate::Result<()> {
-        let dir = tempdir()?;
-
-        {
-            let mut wal = Wal::create(dir.path())?;
-            wal.append(b"hello world!")?;
-            wal.flush(SyncAll)?;
-        }
-
-        let mut fragment = FragmentIter::new(dir.path(), 0)?;
-        assert_eq!(
-            fragment
-                .next()
-                .transpose()?
-                .map(|record| record.payload().to_vec()),
-            Some(b"hello world!".to_vec()),
-        );
-        assert!(fragment.next().is_none());
-
-        Ok(())
-    }
-
-    #[test]
-    fn decoder_rejects_checksum_mismatch() -> crate::Result<()> {
-        let dir = tempdir()?;
-
-        {
-            let mut wal = Wal::create(dir.path())?;
-            wal.append(b"hello world!")?;
-            wal.flush(SyncAll)?;
-        }
-
-        {
-            let mut file = OpenOptions::new()
-                .write(true)
-                .open(dir.path().join("0.wal"))?;
-            file.seek(SeekFrom::Start(13))?;
-            file.write_all(&u64::to_le_bytes(0))?;
-        }
-
-        let mut fragment = FragmentIter::new(dir.path(), 0)?;
-        assert!(matches!(fragment.next(), Some(Err(_))));
-
-        Ok(())
-    }
-
-    #[test]
-    fn wal_smoke_test() -> crate::Result<()> {
-        let dir = tempdir()?;
-
-        {
-            let mut wal = Wal::create(dir.path())?;
-            wal.append(b"hello world!")?;
-            wal.flush(SyncAll)?;
-        }
-
-        {
-            let mut recovered = Vec::new();
-
-            let recovery = Wal::recover(dir.path())?;
-
-            for record in recovery {
-                recovered.push(record?.payload().to_vec());
-            }
-
-            assert_eq!(
-                [b"hello world!".to_vec()],
-                &*recovered,
-                "should have recovered 'hello world!'",
-            );
-        }
-
-        Ok(())
-    }
-
-    #[test]
-    fn wal_rotate_recovery() -> crate::Result<()> {
-        let dir = tempdir()?;
-
-        {
-            let mut wal = Wal::create(dir.path())?;
-            wal.append(b"hello world!")?;
-            wal.rotate()?;
-            wal.append(b"see you world!")?;
-            wal.flush(SyncAll)?;
-        }
-
-        {
-            let mut recovered = Vec::new();
-
-            let mut recovery = Wal::recover(dir.path())?;
-
-            for record in recovery.by_ref() {
-                recovered.push(record?.payload().to_vec());
-            }
-
-            assert_eq!(
-                [b"hello world!".to_vec(), b"see you world!".to_vec()],
-                &*recovered,
-                "should have recovered both records",
-            );
-        }
-
-        Ok(())
-    }
-
-    #[test]
-    fn wal_rotate_continue_after_recovery() -> crate::Result<()> {
-        let dir = tempdir()?;
-
-        {
-            let mut wal = Wal::create(dir.path())?;
-            wal.append(b"hello world!")?;
-            wal.rotate()?;
-            wal.append(b"see you world!")?;
-            wal.flush(SyncAll)?;
-        }
-
-        {
-            let mut recovered = Vec::new();
-
-            let mut recovery = Wal::recover(dir.path())?;
-
-            for record in recovery.by_ref() {
-                let record = record?;
-                recovered.push((record.seqno(), record.payload().to_vec()));
-            }
-
-            let mut wal = recovery.into_writer()?;
-
-            assert_eq!(
-                [
-                    (0, b"hello world!".to_vec()),
-                    (1, b"see you world!".to_vec()),
-                ],
-                &*recovered,
-                "should have recovered both records",
-            );
-
-            wal.append(b"1234")?;
-            wal.append(b"5678")?;
-            wal.flush(SyncAll)?;
-        }
-
-        {
-            let mut recovered = Vec::new();
-
-            let mut recovery = Wal::recover(dir.path())?;
-
-            for record in recovery.by_ref() {
-                let record = record?;
-                recovered.push((record.seqno(), record.payload().to_vec()));
-            }
-
-            assert_eq!(
-                [
-                    (0, b"hello world!".to_vec()),
-                    (1, b"see you world!".to_vec()),
-                    (2, b"1234".to_vec()),
-                    (3, b"5678".to_vec()),
-                ],
-                &*recovered,
-                "should have recovered all records",
-            );
-        }
-
-        Ok(())
-    }
-
-    #[test]
-    fn wal_tracks_sealed_fragments() -> crate::Result<()> {
-        let dir = tempdir()?;
-        let mut wal = Wal::create(dir.path())?;
-
-        assert_eq!(wal.sealed_fragment_count(), 0);
-
-        wal.append(b"first")?;
-        wal.rotate()?;
-        assert_eq!(wal.sealed_fragment_count(), 1);
-
-        wal.append(b"second")?;
-        wal.rotate()?;
-        assert_eq!(wal.sealed_fragment_count(), 2);
-
-        assert!(dir.path().join("0.wal").exists());
-        assert!(dir.path().join("1.wal").exists());
-        assert!(dir.path().join("2.wal").exists());
-
-        Ok(())
-    }
-
-    #[test]
-    fn wal_prunes_sealed_fragments_in_order() -> crate::Result<()> {
-        let dir = tempdir()?;
-        let mut wal = Wal::create(dir.path())?;
-
-        wal.append(b"0")?;
-        wal.rotate()?;
-        wal.append(b"1")?;
-        wal.rotate()?;
-        wal.append(b"2")?;
-        wal.rotate()?;
-        wal.append(b"3")?;
-        wal.flush(SyncAll)?;
-
-        assert_eq!(wal.sealed_fragment_count(), 3);
-
-        // A middle fragment cannot be removed while an older fragment remains.
-        wal.prune(|fragment_id| fragment_id == 1)?;
-        assert_eq!(wal.sealed_fragment_count(), 3);
-
-        wal.prune(|fragment_id| fragment_id < 2)?;
-        assert_eq!(wal.sealed_fragment_count(), 1);
-        assert!(!dir.path().join("0.wal").exists());
-        assert!(!dir.path().join("1.wal").exists());
-        assert!(dir.path().join("2.wal").exists());
-        assert!(dir.path().join("3.wal").exists());
-
-        wal.prune(|_| true)?;
-        assert_eq!(wal.sealed_fragment_count(), 0);
-        assert!(!dir.path().join("2.wal").exists());
-        assert!(dir.path().join("3.wal").exists());
-
-        Ok(())
-    }
-
-    #[test]
-    fn recovery_restores_sealed_fragments() -> crate::Result<()> {
-        let dir = tempdir()?;
-
-        {
-            let mut wal = Wal::create(dir.path())?;
-            wal.append(b"0")?;
-            wal.rotate()?;
-            wal.append(b"1")?;
-            wal.rotate()?;
-            wal.append(b"2")?;
-            wal.flush(SyncAll)?;
-        }
-
-        let mut wal = Wal::recover(dir.path())?;
-
-        // Replay
-        for x in wal.by_ref() {
-            x?;
-        }
-
-        let mut wal = wal.into_writer()?;
-
-        assert_eq!(wal.sealed_fragment_count(), 2);
-
-        wal.prune(|fragment_id| fragment_id == 0)?;
-        assert_eq!(wal.sealed_fragment_count(), 1);
-        assert!(!dir.path().join("0.wal").exists());
-        assert!(dir.path().join("1.wal").exists());
-
-        Ok(())
-    }
-
-    #[test]
-    fn wal_detects_gap_after_first_fragment_is_truncated() -> crate::Result<()> {
-        let dir = tempdir()?;
-
-        let first_fragment_size = {
-            let mut wal = Wal::create(dir.path())?;
-            wal.append(b"0")?;
-            wal.append(b"1")?;
-            let first_fragment_size = wal.active_fragment_size();
-            wal.append(b"2")?;
-            wal.rotate()?;
-            wal.append(b"3")?;
-            wal.append(b"4")?;
-            wal.flush(SyncAll)?;
-
-            first_fragment_size
-        };
-
-        // Overwrite the first segment to create a gap in the sequence numbers
-        {
-            let first_fragment = OpenOptions::new()
-                .write(true)
-                .open(dir.path().join("0.wal"))?;
-            first_fragment.set_len(first_fragment_size)?;
-            first_fragment.sync_all()?;
-        }
-
-        for item in Wal::recover(dir.path())? {
-            if matches!(item, Err(crate::Error::SequenceGap(2))) {
-                return Ok(());
-            }
-        }
-
-        panic!("should have detected sequence gap at 3");
     }
 }
