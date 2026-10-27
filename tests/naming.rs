@@ -1,6 +1,7 @@
 use std::sync::Arc;
 
-use hwal::{DefaultNameStrategy, DurabilityLevel::SyncAll, FragmentId, NameStrategy, Wal};
+use hwal::DurabilityLevel::SyncAll;
+use hwal::{DefaultNameStrategy, FragmentId, NameStrategy, Wal};
 use tempfile::tempdir;
 
 #[test_log::test]
@@ -21,10 +22,15 @@ fn default_name_strategy() -> hwal::Result<()> {
     assert!(dir.path().join("0.hwal").exists());
     assert!(dir.path().join("1.hwal").exists());
 
+    let mut wal = Wal::builder().open(dir.path())?;
+    let mut recovery = wal.recover()?;
+
     let mut recovered = Vec::new();
-    for record in Wal::builder().recover(dir.path())? {
+
+    for record in recovery.by_ref() {
         recovered.push(record?.payload().to_vec());
     }
+    recovery.finish()?;
 
     assert_eq!(recovered, [b"first".to_vec(), b"second".to_vec()]);
 
@@ -73,13 +79,18 @@ fn custom_name_strategy_with_prefix_and_extension() -> hwal::Result<()> {
     assert!(dir.path().join("segment-1.log").exists());
     assert!(!dir.path().join("0.hwal").exists());
 
-    let mut recovered = Vec::new();
-    for record in Wal::builder()
+    let mut wal = Wal::builder()
         .with_name_strategy(Arc::new(SegmentNameStrategy))
-        .recover(dir.path())?
-    {
+        .open(dir.path())?;
+
+    let mut recovery = wal.recover()?;
+
+    let mut recovered = Vec::new();
+
+    for record in recovery.by_ref() {
         recovered.push(record?.payload().to_vec());
     }
+    recovery.finish()?;
 
     assert_eq!(recovered, [b"first".to_vec(), b"second".to_vec()]);
 
@@ -125,17 +136,22 @@ fn custom_name_strategy_with_fixed_width_ids() -> hwal::Result<()> {
     wal.append(b"payload")?;
     wal.flush(SyncAll)?;
 
-    let mut recovery = Wal::builder()
+    drop(wal);
+
+    let mut wal = Wal::builder()
         .with_name_strategy(Arc::new(FixedWidthNameStrategy))
-        .recover(dir.path())?;
+        .open(dir.path())?;
+    let mut recovery = wal.recover()?;
 
     let mut recovered = Vec::new();
+
     for record in recovery.by_ref() {
         recovered.push(record?.payload().to_vec());
     }
+    recovery.finish()?;
+
     assert_eq!(recovered, [b"payload".to_vec()]);
 
-    let mut wal = recovery.into_writer()?;
     wal.prune(|fragment_id| fragment_id == 0)?;
 
     assert!(!dir.path().join("wal-0000.segment").exists());

@@ -1,5 +1,5 @@
 use std::fs::OpenOptions;
-use std::io::{BufWriter, Seek, SeekFrom, Write};
+use std::io::{Seek, SeekFrom, Write};
 
 use tempfile::tempdir;
 use test_log::test;
@@ -34,29 +34,34 @@ fn garbage_tail_is_truncated() -> crate::Result<()> {
     }
 
     {
-        let mut recovery = Wal::builder().recover(dir.path())?;
+        let mut wal = Wal::builder().open(dir.path())?;
+        let mut recovery = wal.recover()?;
+
         let mut recovered = Vec::new();
 
         for record in recovery.by_ref() {
             let record = record?;
             recovered.push(record.payload().to_vec());
         }
+        recovery.finish()?;
 
         assert_eq!(recovered, vec![b"1".to_vec(), b"2".to_vec(), b"3".to_vec()]);
 
-        let mut wal = recovery.into_writer()?;
         wal.append(b"4")?;
         wal.flush(SyncAll)?;
     }
 
     for _ in 0..10 {
-        let recovery = Wal::builder().recover(dir.path())?;
+        let mut wal = Wal::builder().open(dir.path())?;
+        let mut recovery = wal.recover()?;
+
         let mut recovered = Vec::new();
 
-        for record in recovery {
+        for record in recovery.by_ref() {
             let record = record?;
             recovered.push(record.payload().to_vec());
         }
+        recovery.finish()?;
 
         assert_eq!(
             recovered,
@@ -95,19 +100,21 @@ fn garbage_tail_in_sealed_fragment_is_ignored() -> crate::Result<()> {
         file.sync_all()?;
     }
 
-    let mut recovery = Wal::builder().recover(dir.path())?;
+    let mut wal = Wal::builder().open(dir.path())?;
+    let mut recovery = wal.recover()?;
+
     let mut recovered = Vec::new();
 
     for record in recovery.by_ref() {
         recovered.push(record?.payload().to_vec());
     }
+    recovery.finish()?;
 
     assert_eq!(
         recovered,
         vec![b"1".to_vec(), b"2".to_vec(), b"3".to_vec(), b"4".to_vec()],
     );
 
-    let _wal = recovery.into_writer()?;
     let sealed_fragment = dir.path().join("0.hwal");
     assert_eq!(
         std::fs::metadata(&sealed_fragment)?.len(),
@@ -155,16 +162,18 @@ fn wal_preallocates_fragments() -> crate::Result<()> {
     }
 
     {
-        let mut recovery = builder().recover(dir.path())?;
+        let mut wal = builder().open(dir.path())?;
+        let mut recovery = wal.recover()?;
+
         let mut recovered = Vec::new();
 
         for record in recovery.by_ref() {
             recovered.push(record?.payload().to_vec());
         }
+        recovery.finish()?;
 
         assert_eq!(recovered, [b"first".to_vec(), b"second".to_vec()]);
 
-        let _wal = recovery.into_writer()?;
         assert_eq!(
             std::fs::metadata(dir.path().join("1.hwal"))?.len(),
             prealloc,
@@ -198,15 +207,20 @@ fn decoder_rejects_checksum_mismatch() -> crate::Result<()> {
         file.sync_all()?;
     }
 
+    let mut wal = Wal::builder().open(dir.path())?;
+    let mut recovery = wal.recover()?;
+
     assert!(
         matches!(
-            Wal::builder().recover(dir.path())?.next(),
+            recovery.next(),
             Some(Err(crate::Error::Io(error)))
                 if error.kind() == std::io::ErrorKind::InvalidData
                     && error.to_string() == "WAL record checksum mismatch"
         ),
         "recovery should reject the checksum mismatch",
     );
+
+    recovery.finish()?;
 
     Ok(())
 }
@@ -224,16 +238,17 @@ fn wal_rotate_continue_after_recovery() -> crate::Result<()> {
     }
 
     {
-        let mut recovered = Vec::new();
+        let mut wal = Wal::builder().open(dir.path())?;
+        let mut recovery = wal.recover()?;
 
-        let mut recovery = Wal::builder().recover(dir.path())?;
+        let mut recovered = Vec::new();
 
         for record in recovery.by_ref() {
             let record = record?;
             recovered.push((record.seqno(), record.payload().to_vec()));
         }
 
-        let mut wal = recovery.into_writer()?;
+        recovery.finish()?;
 
         assert_eq!(
             [
@@ -250,9 +265,10 @@ fn wal_rotate_continue_after_recovery() -> crate::Result<()> {
     }
 
     {
-        let mut recovered = Vec::new();
+        let mut wal = Wal::builder().open(dir.path())?;
+        let mut recovery = wal.recover()?;
 
-        let mut recovery = Wal::builder().recover(dir.path())?;
+        let mut recovered = Vec::new();
 
         for record in recovery.by_ref() {
             let record = record?;
@@ -269,6 +285,8 @@ fn wal_rotate_continue_after_recovery() -> crate::Result<()> {
             &*recovered,
             "should have recovered all records",
         );
+
+        recovery.finish()?;
     }
 
     Ok(())
@@ -347,14 +365,14 @@ fn recovery_restores_sealed_fragments() -> crate::Result<()> {
         wal.flush(SyncAll)?;
     }
 
-    let mut wal = Wal::builder().recover(dir.path())?;
+    let mut wal = Wal::builder().open(dir.path())?;
+    let mut recovery = wal.recover()?;
 
     // Replay
-    for x in wal.by_ref() {
+    for x in recovery.by_ref() {
         x?;
     }
-
-    let mut wal = wal.into_writer()?;
+    recovery.finish()?;
 
     assert_eq!(wal.sealed_fragment_count(), 2);
 
@@ -393,10 +411,20 @@ fn wal_detects_gap_after_first_fragment_is_truncated() -> crate::Result<()> {
         first_fragment.sync_all()?;
     }
 
-    for item in Wal::builder().recover(dir.path())? {
+    let mut wal = Wal::builder().open(dir.path())?;
+    let mut recovery = wal.recover()?;
+    let mut found_gap = false;
+
+    for item in recovery.by_ref() {
         if matches!(item, Err(crate::Error::SequenceGap(2))) {
-            return Ok(());
+            found_gap = true;
+            break;
         }
+    }
+    recovery.finish()?;
+
+    if found_gap {
+        return Ok(());
     }
 
     panic!("should have detected sequence gap at 3");

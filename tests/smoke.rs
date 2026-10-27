@@ -1,4 +1,5 @@
-use hwal::{DurabilityLevel::SyncAll, Wal};
+use hwal::DurabilityLevel::SyncAll;
+use hwal::Wal;
 use tempfile::tempdir;
 
 #[test_log::test]
@@ -14,11 +15,13 @@ fn wal_recover_hello_world() -> hwal::Result<()> {
     {
         let mut recovered = Vec::new();
 
-        let recovery = Wal::builder().recover(dir.path())?;
+        let mut wal = Wal::builder().open(dir.path())?;
+        let mut recovery = wal.recover()?;
 
-        for record in recovery {
+        for record in recovery.by_ref() {
             recovered.push(record?.payload().to_vec());
         }
+        recovery.finish()?;
 
         assert_eq!(
             [b"hello world!".to_vec()],
@@ -48,11 +51,13 @@ fn wal_empty_rotates() -> hwal::Result<()> {
     {
         let mut recovered = Vec::new();
 
-        let recovery = Wal::builder().recover(dir.path())?;
+        let mut wal = Wal::builder().open(dir.path())?;
+        let mut recovery = wal.recover()?;
 
-        for record in recovery {
+        for record in recovery.by_ref() {
             recovered.push(record?.payload().to_vec());
         }
+        recovery.finish()?;
 
         assert_eq!(
             [b"hello world!".to_vec(), b"goodbye!".to_vec()],
@@ -79,11 +84,13 @@ fn wal_rotate_recovery() -> hwal::Result<()> {
     {
         let mut recovered = Vec::new();
 
-        let mut recovery = Wal::builder().recover(dir.path())?;
+        let mut wal = Wal::builder().open(dir.path())?;
+        let mut recovery = wal.recover()?;
 
         for record in recovery.by_ref() {
             recovered.push(record?.payload().to_vec());
         }
+        recovery.finish()?;
 
         assert_eq!(
             [b"hello world!".to_vec(), b"see you world!".to_vec()],
@@ -113,10 +120,14 @@ fn wal_pruning_sealed_fragments_preserves_recovery() -> hwal::Result<()> {
         wal.flush(SyncAll)?;
     }
 
+    let mut wal = Wal::builder().open(dir.path())?;
+    let mut recovery = wal.recover()?;
+
     let mut recovered = Vec::new();
-    for record in Wal::builder().recover(dir.path())? {
+    for record in recovery.by_ref() {
         recovered.push(record?.payload().to_vec());
     }
+    recovery.finish()?;
 
     assert_eq!(
         recovered,

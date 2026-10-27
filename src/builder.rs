@@ -7,7 +7,6 @@ use std::fs::DirEntry;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use crate::recovery::Recovery;
 use crate::FragmentId;
 
 /// Defines a naming strategy for WAL fragments to use
@@ -90,14 +89,14 @@ impl Builder {
         crate::Wal::create(path, self.0)
     }
 
-    /// Prepares a WAL recovery.
+    /// Opens an existing WAL.
     ///
     /// # Errors
     ///
     /// Errors if an I/O error occurred.
-    pub fn recover(self, path: impl AsRef<Path>) -> crate::Result<crate::Recovery> {
+    pub fn open(self, path: impl AsRef<Path>) -> crate::Result<crate::Wal> {
         #[expect(clippy::expect_used, clippy::missing_panics_doc)]
-        let path = std::path::absolute(path.as_ref()).expect("path should be valid");
-        Recovery::new(path, self.0)
+        let path: PathBuf = std::path::absolute(path.as_ref()).expect("path should be valid");
+        crate::Wal::open(path, self.0)
     }
 }

@@ -3,16 +3,16 @@
 // (found in the LICENSE-* files in the repository)
 
 use std::collections::VecDeque;
-use std::fs::{DirEntry, File, OpenOptions};
+use std::fs::{DirEntry, File};
 use std::hash::Hasher;
-use std::io::{BufReader, BufWriter, Read, Seek};
+use std::io::{BufReader, Read, Seek};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use byteorder::{ReadBytesExt, LE};
 use varint_rs::VarintReader;
 
-use crate::builder::{NameStrategy, Options};
+use crate::builder::NameStrategy;
 use crate::checksum::ChecksummedReader;
 use crate::io::CountingReader;
 use crate::record::Record;
@@ -224,8 +224,9 @@ impl Iterator for FragmentIter {
 }
 
 /// WAL recovery
-pub struct Recovery {
-    pub(crate) path: PathBuf,
+pub struct Recovery<'a> {
+    wal: &'a mut Wal,
+
     pub(crate) current_fragment: FragmentId,
     pub(crate) highest_seqno: Option<SeqNo>,
     pub(crate) last_valid_pos: u64,
@@ -235,8 +236,13 @@ pub struct Recovery {
     replay: Replay,
 
     expected_seqno: Option<SeqNo>,
+}
 
-    opts: Options,
+pub fn find_active_fragment_file(
+    path: &Path,
+    name_strategy: &dyn NameStrategy,
+) -> crate::Result<Option<DirEntry>> {
+    Ok(collect_fragment_files(path, name_strategy)?.pop())
 }
 
 fn collect_fragment_files(
@@ -271,7 +277,7 @@ fn collect_fragment_files(
     Ok(fragment_paths)
 }
 
-impl Iterator for Recovery {
+impl Iterator for Recovery<'_> {
     type Item = crate::Result<Record>;
 
     fn next(&mut self) -> Option<Self::Item> {
@@ -309,16 +315,18 @@ impl Iterator for Recovery {
     }
 }
 
-impl Recovery {
-    pub(crate) fn new(path: PathBuf, opts: Options) -> crate::Result<Self> {
+impl<'a> Recovery<'a> {
+    pub(crate) fn new(wal: &'a mut Wal) -> crate::Result<Self> {
+        let path = wal.path();
+
         log::debug!("Initializing WAL recovery at {}", path.display());
 
-        let name_strategy = &opts.name_strategy;
+        let name_strategy = &wal.opts.name_strategy;
 
-        let fragment_paths = collect_fragment_files(&path, &**name_strategy)?;
+        let fragment_paths = collect_fragment_files(path, &**name_strategy)?;
 
         let replay = Replay::new(
-            path.clone(),
+            path.to_path_buf(),
             fragment_paths
                 .iter()
                 .map(|dirent| name_strategy.extract_id(&dirent.file_name()))
@@ -327,7 +335,6 @@ impl Recovery {
         )?;
 
         Ok(Self {
-            path,
             current_fragment: fragment_paths
                 .last()
                 .map(|dirent| name_strategy.extract_id(&dirent.file_name()))
@@ -346,51 +353,30 @@ impl Recovery {
 
             expected_seqno: None,
 
-            opts,
+            wal,
         })
     }
 
-    /// Converts the recovery into a `Wal`.
-    ///
-    /// # Errors
-    ///
-    /// Errors if an I/O error occurred.
-    pub fn into_writer(self) -> crate::Result<Wal> {
-        Ok(Wal {
-            writer: {
-                let path = self
-                    .opts
-                    .name_strategy
-                    .fmt(&self.path, self.current_fragment);
+    pub fn finish(self) -> crate::Result<()> {
+        let prealloc_bytes = self.wal.opts.preallocation_bytes;
 
-                log::trace!(
-                    "Restoring active fragment as writer: {} @ 0x{:X}",
-                    path.display(),
-                    self.last_valid_pos,
-                );
+        let file = self.wal.writer().get_mut();
 
-                let mut file = OpenOptions::new().write(true).open(&path)?;
+        log::trace!("Truncating active fragment to {}", self.last_valid_pos);
+        file.set_len(self.last_valid_pos)?;
 
-                log::trace!("Truncating active fragment to {}", self.last_valid_pos);
-                file.set_len(self.last_valid_pos)?;
+        if self.last_valid_pos < prealloc_bytes {
+            file.set_len(prealloc_bytes)?;
+        }
 
-                if self.last_valid_pos < self.opts.preallocation_bytes {
-                    file.set_len(self.opts.preallocation_bytes)?;
-                }
+        file.seek(std::io::SeekFrom::Start(self.last_valid_pos))?;
+        file.sync_all()?;
 
-                file.seek(std::io::SeekFrom::Start(self.last_valid_pos))?;
-                file.sync_all()?;
+        self.wal.seqno = self.highest_seqno.map(|x| x + 1).unwrap_or_default();
+        self.wal.active_size = self.last_valid_pos;
+        self.wal.base_seqno = self.base_seqno;
+        self.wal.sealed_fragments = self.sealed_fragments;
 
-                BufWriter::new(file)
-            },
-            path: self.path,
-            current_fragment: self.current_fragment,
-            seqno: self.highest_seqno.map(|x| x + 1).unwrap_or_default(),
-            active_size: self.last_valid_pos,
-            base_seqno: self.base_seqno,
-            sealed_fragments: self.sealed_fragments,
-
-            opts: self.opts,
-        })
+        Ok(())
     }
 }
