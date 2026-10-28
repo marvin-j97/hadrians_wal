@@ -5,7 +5,7 @@
 </p>
 
 <h1 align="center">
-    Hadrian's WAL
+    "This is not just a WAL - it's Hadrians's WAL"
 </h1>
 
 A simple file-based, rotating write-ahead log with checksumming.
