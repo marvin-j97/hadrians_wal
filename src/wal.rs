@@ -31,6 +31,13 @@ pub struct Wal {
     pub(crate) base_seqno: u64,
 }
 
+impl Drop for Wal {
+    fn drop(&mut self) {
+        log::trace!("Flushing WAL at {} with SyncAll", self.path.display());
+        self.flush(DurabilityLevel::SyncAll).ok();
+    }
+}
+
 impl Wal {
     /// Returns the folder the write-ahead log is contained in.
     #[must_use]
