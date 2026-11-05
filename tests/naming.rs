@@ -22,6 +22,11 @@ fn default_name_strategy() -> hwal::Result<()> {
     assert!(dir.path().join("0.hwal").exists());
     assert!(dir.path().join("1.hwal").exists());
 
+    // NOTE: Files that only end in `.hwal` are not WAL fragments (e.g. macOS AppleDouble files)
+    for name in ["._0.hwal", "._1.hwal", ".hwal", "x.hwal", "2.hwal.bak"] {
+        std::fs::File::create(dir.path().join(name))?;
+    }
+
     let mut wal = Wal::builder().open(dir.path())?;
     let mut recovery = wal.recover()?;
 

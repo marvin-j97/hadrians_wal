@@ -12,21 +12,26 @@
 //!
 //! # fn main() -> hwal::Result<()> {
 //! # let dir = tempdir()?;
-//! // Open a WAL and write some stuff
-//! let mut wal = Wal::create(&dir)?;
+//! // Create a WAL and write some stuff
+//! let mut wal = Wal::builder().create_new(dir.path())?;
 //! wal.append(b"hello, WAL!")?;
 //! wal.flush(DurabilityLevel::SyncAll)?;
 //! drop(wal);
 //!
-//! // Recover the WAL
-//! let mut recovered = Vec::new();
+//! // Open the WAL again, and recover its records
+//! let mut wal = Wal::builder().open(dir.path())?;
+//! let mut recovery = wal.recover()?;
 //!
-//! let mut recovery = Wal::recover(&dir)?;
+//! let mut recovered = Vec::new();
 //!
 //! for record in recovery.by_ref() {
 //!     let record = record?;
 //!     recovered.push(record.payload().to_vec());
 //! }
+//!
+//! // NOTE: Cuts off a half-written record at the end (e.g. after a crash),
+//! // so new appends continue after the last valid record
+//! recovery.finish()?;
 //!
 //! assert_eq!(recovered, vec![b"hello, WAL!".to_vec()]);
 //! # Ok(())

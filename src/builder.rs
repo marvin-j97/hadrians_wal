@@ -24,24 +24,26 @@ pub trait NameStrategy: Send + Sync {
 /// The default naming strategy (`{id}.hwal`)
 pub struct DefaultNameStrategy;
 
+impl DefaultNameStrategy {
+    fn parse_id(filename: &OsStr) -> Option<FragmentId> {
+        filename.to_str()?.strip_suffix(".hwal")?.parse().ok()
+    }
+}
+
 impl NameStrategy for DefaultNameStrategy {
-    #[warn(clippy::unwrap_used)]
+    #[expect(clippy::expect_used)]
     fn extract_id(&self, filename: &OsStr) -> FragmentId {
-        let s = filename.to_str().unwrap();
-        let s = s.strip_suffix(".hwal").unwrap();
-        s.parse().unwrap()
+        Self::parse_id(filename).expect("should be a WAL file")
     }
 
     fn fmt(&self, path: &Path, id: FragmentId) -> PathBuf {
         path.join(format!("{id}.hwal"))
     }
 
+    // NOTE: Only `{id}.hwal` counts, so other files ending in `.hwal`
+    // (e.g. macOS' `._0.hwal`) are ignored, instead of panicking in `extract_id`
     fn is_wal_file(&self, dirent: &DirEntry) -> bool {
-        dirent
-            .path()
-            .as_os_str()
-            .to_string_lossy()
-            .ends_with(".hwal")
+        Self::parse_id(&dirent.file_name()).is_some()
     }
 }
 
