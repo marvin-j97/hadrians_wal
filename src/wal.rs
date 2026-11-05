@@ -121,6 +121,12 @@ impl Wal {
         })
     }
 
+    /// Returns the current active fragment ID.
+    #[must_use]
+    pub fn active_fragment_id(&self) -> FragmentId {
+        self.current_fragment
+    }
+
     /// Returns the size of the active (latest) WAL fragments in bytes.
     #[must_use]
     pub fn active_fragment_size(&self) -> u64 {
