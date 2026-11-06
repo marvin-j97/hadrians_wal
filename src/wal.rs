@@ -158,12 +158,22 @@ impl Wal {
         Ok(size)
     }
 
-    /// Rotates the WAL to a new fragment.
+    /// Rotates the WAL to a new fragment, returning the path of the new fragment.
+    ///
+    /// Returns `None` (and does nothing) if the active fragment is empty.
     ///
     /// # Errors
     ///
     /// Errors if an I/O error occurred.
-    pub fn rotate(&mut self) -> crate::Result<PathBuf> {
+    pub fn rotate(&mut self) -> crate::Result<Option<PathBuf>> {
+        if self.active_size == 0 {
+            log::trace!(
+                "Not rotating empty active WAL fragment #{}",
+                self.current_fragment,
+            );
+            return Ok(None);
+        }
+
         log::trace!("Rotating active WAL fragment #{}", self.current_fragment);
 
         self.flush(DurabilityLevel::SyncAll)?;
@@ -195,7 +205,7 @@ impl Wal {
             self.current_fragment,
         );
 
-        Ok(new_path)
+        Ok(Some(new_path))
     }
 
     /// Adds a new WAL record.

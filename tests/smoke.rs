@@ -40,10 +40,17 @@ fn wal_empty_rotates() -> hwal::Result<()> {
     {
         let mut wal = Wal::builder().create_new(dir.path())?;
         wal.append(b"hello world!")?;
-        wal.rotate()?;
-        wal.rotate()?;
-        wal.rotate()?;
-        wal.rotate()?;
+        assert!(wal.rotate()?.is_some());
+
+        // NOTE: The new fragment is still empty, so these do nothing
+        assert!(wal.rotate()?.is_none());
+        assert!(wal.rotate()?.is_none());
+        assert!(wal.rotate()?.is_none());
+
+        assert_eq!(1, wal.sealed_fragment_count());
+        assert_eq!(1, wal.active_fragment_id());
+        assert_eq!(2, std::fs::read_dir(dir.path())?.count());
+
         wal.append(b"goodbye!")?;
         wal.flush(SyncAll)?;
     }

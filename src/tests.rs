@@ -429,3 +429,205 @@ fn wal_detects_gap_after_first_fragment_is_truncated() -> crate::Result<()> {
 
     panic!("should have detected sequence gap at 3");
 }
+
+/// Recovery with `RecoveryMode::SkipCorrupted`
+mod skip_corrupted {
+    use super::*;
+    use test_log::test;
+
+    /// Flips a byte inside the first occurrence of `needle` in the fragment file
+    #[expect(clippy::indexing_slicing)]
+    fn corrupt_bytes(path: &std::path::Path, needle: &[u8]) -> std::io::Result<()> {
+        let mut bytes = std::fs::read(path)?;
+
+        let pos = bytes
+            .windows(needle.len())
+            .position(|w| w == needle)
+            .expect("needle should be in the file");
+
+        bytes[pos + needle.len() / 2] ^= 0xFF;
+        std::fs::write(path, bytes)
+    }
+
+    /// Recovers all records, returns (seqno, payload) pairs and the number of skipped records
+    #[expect(clippy::type_complexity)]
+    fn recover_all(
+        dir: &std::path::Path,
+        mode: RecoveryMode,
+    ) -> crate::Result<(Vec<(SeqNo, Vec<u8>)>, usize)> {
+        let mut wal = Wal::builder().with_recovery_mode(mode).open(dir)?;
+        let mut recovery = wal.recover()?;
+
+        let mut recovered = Vec::new();
+
+        for record in recovery.by_ref() {
+            let record = record?;
+            recovered.push((record.seqno(), record.payload().to_vec()));
+        }
+
+        let skipped = recovery.skipped_count();
+        recovery.finish()?;
+
+        Ok((recovered, skipped))
+    }
+
+    #[test]
+    #[expect(clippy::unwrap_used)]
+    fn discards_corrupted_payload_and_continues() -> crate::Result<()> {
+        let dir = tempdir()?;
+
+        {
+            let mut wal = Wal::builder().create_new(dir.path())?;
+            wal.append(b"payload-one")?;
+            wal.append(b"payload-two")?;
+            wal.append(b"payload-three")?;
+            wal.flush(SyncAll)?;
+        }
+
+        corrupt_bytes(&dir.path().join("0.hwal"), b"payload-two")?;
+
+        // NOTE: The default mode still rejects the corrupted record
+        {
+            let mut wal = Wal::builder().open(dir.path())?;
+            let mut recovery = wal.recover()?;
+
+            assert_eq!(b"payload-one", recovery.next().unwrap()?.payload());
+            assert!(matches!(
+                recovery.next(),
+                Some(Err(crate::Error::Io(error))) if error.kind() == std::io::ErrorKind::InvalidData,
+            ));
+        }
+
+        let (recovered, skipped) = recover_all(dir.path(), RecoveryMode::SkipCorrupted)?;
+
+        assert_eq!(
+            vec![(0, b"payload-one".to_vec()), (2, b"payload-three".to_vec())],
+            recovered,
+        );
+        assert_eq!(1, skipped);
+
+        // NOTE: New records continue after the discarded one, with the next seqno
+        {
+            let mut wal = Wal::builder()
+                .with_recovery_mode(RecoveryMode::SkipCorrupted)
+                .open(dir.path())?;
+
+            let mut recovery = wal.recover()?;
+
+            for record in recovery.by_ref() {
+                record?;
+            }
+
+            recovery.finish()?;
+
+            wal.append(b"payload-four")?;
+            wal.flush(SyncAll)?;
+        }
+
+        let (recovered, skipped) = recover_all(dir.path(), RecoveryMode::SkipCorrupted)?;
+        assert_eq!(
+            vec![
+                (0, b"payload-one".to_vec()),
+                (2, b"payload-three".to_vec()),
+                (3, b"payload-four".to_vec()),
+            ],
+            recovered,
+        );
+        assert_eq!(1, skipped);
+
+        Ok(())
+    }
+
+    /// The first record of a fragment carries its base seqno; discarding its payload
+    /// must not change the seqnos of the following records
+    #[test]
+    fn discards_first_record_of_fragment() -> crate::Result<()> {
+        let dir = tempdir()?;
+
+        {
+            let mut wal = Wal::builder().create_new(dir.path())?;
+            wal.append(b"payload-one")?;
+            wal.append(b"payload-two")?;
+            wal.flush(SyncAll)?;
+        }
+
+        corrupt_bytes(&dir.path().join("0.hwal"), b"payload-one")?;
+
+        let (recovered, skipped) = recover_all(dir.path(), RecoveryMode::SkipCorrupted)?;
+        assert_eq!(vec![(1, b"payload-two".to_vec())], recovered);
+        assert_eq!(1, skipped);
+
+        Ok(())
+    }
+
+    /// A corrupted payload in a sealed fragment is discarded, recovery continues
+    /// in the next fragment without a sequence gap
+    #[test]
+    fn discards_corrupted_payload_in_sealed_fragment() -> crate::Result<()> {
+        let dir = tempdir()?;
+
+        {
+            let mut wal = Wal::builder().create_new(dir.path())?;
+            wal.append(b"payload-one")?;
+            wal.append(b"payload-two")?;
+            wal.rotate()?;
+            wal.append(b"payload-three")?;
+            wal.flush(SyncAll)?;
+        }
+
+        corrupt_bytes(&dir.path().join("0.hwal"), b"payload-two")?;
+
+        let (recovered, skipped) = recover_all(dir.path(), RecoveryMode::SkipCorrupted)?;
+
+        assert_eq!(
+            vec![(0, b"payload-one".to_vec()), (2, b"payload-three".to_vec())],
+            recovered,
+        );
+        assert_eq!(1, skipped);
+
+        Ok(())
+    }
+
+    /// The frame header tells where the next record starts, so a corrupted header
+    /// is still an error, also in skip mode
+    #[test]
+    #[expect(clippy::unwrap_used, clippy::indexing_slicing)]
+    fn rejects_corrupted_header() -> crate::Result<()> {
+        let dir = tempdir()?;
+
+        let first_record_size = {
+            let mut wal = Wal::builder().create_new(dir.path())?;
+            wal.append(b"payload-one")?;
+            let size = wal.active_fragment_size();
+            wal.append(b"payload-two")?;
+            wal.flush(SyncAll)?;
+            size
+        };
+
+        // NOTE: Corrupt the payload length of the second record, which is covered by the
+        // header checksum (the byte before its 2-byte header checksum)
+        {
+            let path = dir.path().join("0.hwal");
+            let mut bytes = std::fs::read(&path)?;
+
+            let payload_len_pos = first_record_size as usize + "HW\0\0".len() + 1 + 4;
+            bytes[payload_len_pos] ^= 0x01;
+
+            std::fs::write(&path, bytes)?;
+        }
+
+        let mut wal = Wal::builder()
+            .with_recovery_mode(RecoveryMode::SkipCorrupted)
+            .open(dir.path())?;
+
+        let mut recovery = wal.recover()?;
+
+        assert_eq!(b"payload-one", recovery.next().unwrap()?.payload());
+        assert!(matches!(
+            recovery.next(),
+            Some(Err(crate::Error::Io(error))) if error.kind() == std::io::ErrorKind::InvalidData,
+        ));
+
+        Ok(())
+    }
+}

@@ -66,6 +66,9 @@ pub use wal::Wal;
 
 pub use crate::builder::{Builder, DefaultNameStrategy, NameStrategy};
 
+#[doc(hidden)]
+pub use crate::builder::RecoveryMode;
+
 /// Fragment ID
 ///
 /// Monotonically increasing

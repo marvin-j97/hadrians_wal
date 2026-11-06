@@ -134,7 +134,12 @@ fn custom_name_strategy_with_fixed_width_ids() -> hwal::Result<()> {
         .with_name_strategy(Arc::new(FixedWidthNameStrategy))
         .create_new(dir.path())?;
 
-    assert_eq!(wal.rotate()?, dir.path().join("wal-0001.segment"),);
+    // NOTE: Rotating an empty fragment does nothing
+    assert_eq!(None, wal.rotate()?);
+
+    wal.append(b"sealed")?;
+
+    assert_eq!(Some(dir.path().join("wal-0001.segment")), wal.rotate()?);
     assert!(dir.path().join("wal-0000.segment").exists());
     assert!(dir.path().join("wal-0001.segment").exists());
 
@@ -155,7 +160,7 @@ fn custom_name_strategy_with_fixed_width_ids() -> hwal::Result<()> {
     }
     recovery.finish()?;
 
-    assert_eq!(recovered, [b"payload".to_vec()]);
+    assert_eq!(recovered, [b"sealed".to_vec(), b"payload".to_vec()]);
 
     wal.prune(|fragment_id| fragment_id == 0)?;
 

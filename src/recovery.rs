@@ -12,7 +12,7 @@ use std::sync::Arc;
 use byteorder::{ReadBytesExt, LE};
 use varint_rs::VarintReader;
 
-use crate::builder::NameStrategy;
+use crate::builder::{NameStrategy, RecoveryMode};
 use crate::checksum::ChecksummedReader;
 use crate::io::CountingReader;
 use crate::record::Record;
@@ -23,6 +23,7 @@ struct Replay {
     fragments: VecDeque<FragmentId>,
     inner: Option<FragmentIter>,
     name_strategy: Arc<dyn NameStrategy>,
+    mode: RecoveryMode,
 }
 
 impl Replay {
@@ -30,24 +31,30 @@ impl Replay {
         path: PathBuf,
         mut fragments: VecDeque<FragmentId>,
         name_strategy: Arc<dyn NameStrategy>,
+        mode: RecoveryMode,
     ) -> crate::Result<Self> {
         let id = fragments
             .pop_front()
             .expect("should have at least one fragment");
 
-        let inner = Some(FragmentIter::new(&path, id, &*name_strategy)?);
+        let inner = Some(FragmentIter::new(&path, id, &*name_strategy, mode)?);
 
         Ok(Self {
             path,
             fragments,
             inner,
             name_strategy,
+            mode,
         })
     }
 }
 
 enum ReplayItem {
     Record(Record),
+
+    /// A record with a corrupted payload was discarded (see [`RecoveryMode::SkipCorruptedPayloads`])
+    Skipped(SeqNo),
+
     EndFragment(FragmentIter),
 }
 
@@ -55,8 +62,11 @@ impl Iterator for Replay {
     type Item = crate::Result<ReplayItem>;
 
     fn next(&mut self) -> Option<Self::Item> {
-        if let Some(record) = self.inner.as_mut()?.next() {
-            Some(record.map(ReplayItem::Record))
+        if let Some(frame) = self.inner.as_mut()?.next() {
+            Some(frame.map(|frame| match frame {
+                Frame::Record(record) => ReplayItem::Record(record),
+                Frame::Skipped(seqno) => ReplayItem::Skipped(seqno),
+            }))
         } else {
             let next_id = self.fragments.pop_front();
 
@@ -64,7 +74,7 @@ impl Iterator for Replay {
             let prev = std::mem::replace(
                 &mut self.inner,
                 next_id.map(|id| {
-                    FragmentIter::new(&self.path, id, &*self.name_strategy).expect("fix")
+                    FragmentIter::new(&self.path, id, &*self.name_strategy, self.mode).expect("fix")
                 }),
             )
             .expect("should exist");
@@ -74,14 +84,23 @@ impl Iterator for Replay {
     }
 }
 
+/// A decoded WAL frame
+pub(crate) enum Frame {
+    Record(Record),
+
+    /// The frame header is valid, but the payload is corrupted, so it was discarded
+    Skipped(SeqNo),
+}
+
 /// A WAL fragment
-pub struct FragmentIter {
+pub(crate) struct FragmentIter {
     id: FragmentId,
     reader: BufReader<File>,
     highest_seqno: u64,
     item_count: usize,
     last_valid_pos: u64,
     base_seqno: u64,
+    mode: RecoveryMode,
 }
 
 impl FragmentIter {
@@ -89,6 +108,7 @@ impl FragmentIter {
         path: &Path,
         id: FragmentId,
         name_strategy: &dyn NameStrategy,
+        mode: RecoveryMode,
     ) -> crate::Result<Self> {
         let path = name_strategy.fmt(path, id);
 
@@ -102,6 +122,7 @@ impl FragmentIter {
             item_count: 0,
             last_valid_pos: 0,
             base_seqno: 0,
+            mode,
         })
     }
 
@@ -121,7 +142,7 @@ impl FragmentIter {
         self.base_seqno
     }
 
-    fn decode_next_record(&mut self) -> crate::Result<Option<Record>> {
+    fn decode_next_record(&mut self) -> crate::Result<Option<Frame>> {
         let mut header = [0; 4];
 
         let mut counter = CountingReader::new(&mut self.reader);
@@ -195,7 +216,9 @@ impl FragmentIter {
             clippy::cast_possible_truncation,
             reason = "we purposefully only use the lower 32 bits of the hash"
         )]
-        if hasher.digest() as u32 != expected_hash {
+        let payload_is_valid = hasher.digest() as u32 == expected_hash;
+
+        if !payload_is_valid && self.mode != RecoveryMode::SkipCorrupted {
             return Err(std::io::Error::new(
                 std::io::ErrorKind::InvalidData,
                 "WAL record checksum mismatch",
@@ -203,20 +226,30 @@ impl FragmentIter {
             .into());
         }
 
+        // NOTE: Even a discarded record moves the position and seqno forward:
+        // its frame is valid, so the next record starts right after it
         self.item_count += 1;
         self.highest_seqno = seqno;
         self.last_valid_pos += counter.count() as u64;
 
-        Ok(Some(Record {
+        if !payload_is_valid {
+            log::warn!(
+                "Discarding WAL record #{seqno} in fragment #{} (payload checksum mismatch)",
+                self.id,
+            );
+            return Ok(Some(Frame::Skipped(seqno)));
+        }
+
+        Ok(Some(Frame::Record(Record {
             payload,
             seqno,
             fragment_id: self.id,
-        }))
+        })))
     }
 }
 
 impl Iterator for FragmentIter {
-    type Item = crate::Result<Record>;
+    type Item = crate::Result<Frame>;
 
     fn next(&mut self) -> Option<Self::Item> {
         self.decode_next_record().transpose()
@@ -236,6 +269,9 @@ pub struct Recovery<'a> {
     replay: Replay,
 
     expected_seqno: Option<SeqNo>,
+
+    /// Records discarded because of a corrupted payload
+    skipped_count: usize,
 }
 
 pub fn find_active_fragment_file(
@@ -277,6 +313,28 @@ fn collect_fragment_files(
     Ok(fragment_paths)
 }
 
+impl Recovery<'_> {
+    /// Checks that `seqno` directly follows the previous record, so no record is missing.
+    fn check_seqno(&mut self, seqno: SeqNo) -> crate::Result<()> {
+        if let Some(expected) = self.expected_seqno {
+            if seqno != expected {
+                return Err(crate::Error::SequenceGap(expected));
+            }
+        }
+
+        self.expected_seqno = Some(seqno + 1);
+        Ok(())
+    }
+
+    /// Returns the number of records that were discarded because of a corrupted payload
+    /// (see [`RecoveryMode::SkipCorruptedPayloads`]).
+    #[doc(hidden)]
+    #[must_use]
+    pub fn skipped_count(&self) -> usize {
+        self.skipped_count
+    }
+}
+
 impl Iterator for Recovery<'_> {
     type Item = crate::Result<Record>;
 
@@ -284,22 +342,20 @@ impl Iterator for Recovery<'_> {
         loop {
             match self.replay.next()? {
                 Ok(ReplayItem::Record(record)) => {
-                    let seqno = record.seqno();
-
-                    match self.expected_seqno {
-                        Some(s) => {
-                            if seqno == s {
-                                self.expected_seqno = Some(seqno + 1);
-                            } else {
-                                return Some(Err(crate::Error::SequenceGap(s)));
-                            }
-                        }
-                        None => {
-                            self.expected_seqno = Some(seqno + 1);
-                        }
+                    if let Err(e) = self.check_seqno(record.seqno()) {
+                        return Some(Err(e));
                     }
 
                     return Some(Ok(record));
+                }
+                Ok(ReplayItem::Skipped(seqno)) => {
+                    // NOTE: The record is discarded, but its seqno still counts,
+                    // so the skip itself is not a gap
+                    if let Err(e) = self.check_seqno(seqno) {
+                        return Some(Err(e));
+                    }
+
+                    self.skipped_count += 1;
                 }
                 Ok(ReplayItem::EndFragment(fragment)) => {
                     if let Some(seqno) = fragment.get_highest_seqno() {
@@ -332,6 +388,7 @@ impl<'a> Recovery<'a> {
                 .map(|dirent| name_strategy.extract_id(&dirent.file_name()))
                 .collect::<VecDeque<_>>(),
             name_strategy.clone(),
+            wal.opts.recovery_mode,
         )?;
 
         Ok(Self {
@@ -352,6 +409,7 @@ impl<'a> Recovery<'a> {
             replay,
 
             expected_seqno: None,
+            skipped_count: 0,
 
             wal,
         })

@@ -47,9 +47,29 @@ impl NameStrategy for DefaultNameStrategy {
     }
 }
 
+/// How WAL recovery treats corrupted records.
+#[doc(hidden)]
+#[derive(Copy, Clone, Debug, Default, Eq, PartialEq)]
+pub enum RecoveryMode {
+    /// The tail of the active fragment is truncated if it is garbage (a torn write or
+    /// preallocated space); the tail of a sealed fragment just ends that fragment (missing
+    /// records are detected by the sequence numbers). A corrupted record is an error.
+    #[default]
+    TolerateCorruptTail,
+
+    /// Recovers as much as possible: a record with
+    /// a valid frame header and a corrupted payload (checksum mismatch) is discarded,
+    /// and recovery continues with the next record.
+    ///
+    /// NOTE: The frame header (which has its own checksum) still has to be valid,
+    /// because it tells where the next record starts.
+    SkipCorrupted,
+}
+
 pub struct Options {
     pub(crate) preallocation_bytes: u64,
     pub(crate) name_strategy: Arc<dyn NameStrategy>,
+    pub(crate) recovery_mode: RecoveryMode,
 }
 
 impl Default for Options {
@@ -57,6 +77,7 @@ impl Default for Options {
         Self {
             preallocation_bytes: 0,
             name_strategy: Arc::new(DefaultNameStrategy),
+            recovery_mode: RecoveryMode::default(),
         }
     }
 }
@@ -77,6 +98,14 @@ impl Builder {
     #[must_use]
     pub fn with_name_strategy(mut self, strategy: Arc<dyn NameStrategy>) -> Self {
         self.0.name_strategy = strategy;
+        self
+    }
+
+    /// Sets how recovery treats corrupted records, see [`RecoveryMode`].
+    #[doc(hidden)]
+    #[must_use]
+    pub fn with_recovery_mode(mut self, mode: RecoveryMode) -> Self {
+        self.0.recovery_mode = mode;
         self
     }
 
