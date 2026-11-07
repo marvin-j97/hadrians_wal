@@ -302,7 +302,7 @@ impl Wal {
     /// # Errors
     ///
     /// Errors if an I/O error occurred.
-    pub fn prune(&mut self, f: impl Fn(FragmentId) -> bool) -> crate::Result<()> {
+    pub fn prune(&mut self, mut f: impl FnMut(FragmentId) -> bool) -> crate::Result<()> {
         while let Some(&fragment_id) = self.sealed_fragments.front() {
             if !f(fragment_id) {
                 break;
