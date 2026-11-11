@@ -139,6 +139,15 @@ impl Wal {
         self.sealed_fragments.len()
     }
 
+    /// Returns the paths of the sealed (non-active) WAL fragments, oldest first.
+    ///
+    /// Sealed fragments are never written to again.
+    pub fn sealed_fragment_paths(&self) -> impl Iterator<Item = PathBuf> + '_ {
+        self.sealed_fragments
+            .iter()
+            .map(|&id| self.opts.name_strategy.fmt(&self.path, id))
+    }
+
     /// Returns the disk usage of the WAL.
     ///
     /// # Errors

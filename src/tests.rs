@@ -631,3 +631,33 @@ mod skip_corrupted {
         Ok(())
     }
 }
+
+#[test]
+fn wal_lists_sealed_fragment_paths() -> crate::Result<()> {
+    let dir = tempdir()?;
+
+    let mut wal = Wal::builder().create_new(dir.path())?;
+    assert_eq!(0, wal.sealed_fragment_paths().count());
+
+    wal.append(b"0")?;
+    wal.rotate()?;
+    wal.append(b"1")?;
+    wal.rotate()?;
+    wal.append(b"2")?;
+
+    let paths = wal.sealed_fragment_paths().collect::<Vec<_>>();
+    assert_eq!(
+        vec![dir.path().join("0.hwal"), dir.path().join("1.hwal")],
+        paths,
+        "only the sealed fragments, oldest first",
+    );
+    assert!(paths.iter().all(|path| path.exists()));
+
+    wal.prune(|fragment_id| fragment_id == 0)?;
+    assert_eq!(
+        vec![dir.path().join("1.hwal")],
+        wal.sealed_fragment_paths().collect::<Vec<_>>(),
+    );
+
+    Ok(())
+}
