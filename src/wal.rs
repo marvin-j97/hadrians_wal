@@ -135,6 +135,7 @@ impl Wal {
 
     /// Returns the number of sealed (non-active) WAL fragments.
     #[must_use]
+    #[doc(hidden)]
     pub fn sealed_fragment_count(&self) -> usize {
         self.sealed_fragments.len()
     }
