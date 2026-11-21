@@ -62,12 +62,13 @@ fn wal_empty_rotates() -> hwal::Result<()> {
         let mut recovery = wal.recover()?;
 
         for record in recovery.by_ref() {
-            recovered.push(record?.payload().to_vec());
+            let record = record?;
+            recovered.push((record.fragment_id(), record.payload().to_vec()));
         }
         recovery.finish()?;
 
         assert_eq!(
-            [b"hello world!".to_vec(), b"goodbye!".to_vec()],
+            [(0, b"hello world!".to_vec()), (1, b"goodbye!".to_vec())],
             &*recovered,
             "should have recovered the 2 records",
         );
@@ -95,12 +96,16 @@ fn wal_rotate_recovery() -> hwal::Result<()> {
         let mut recovery = wal.recover()?;
 
         for record in recovery.by_ref() {
-            recovered.push(record?.payload().to_vec());
+            let record = record?;
+            recovered.push((record.fragment_id(), record.payload().to_vec()));
         }
         recovery.finish()?;
 
         assert_eq!(
-            [b"hello world!".to_vec(), b"see you world!".to_vec()],
+            [
+                (0, b"hello world!".to_vec()),
+                (1, b"see you world!".to_vec())
+            ],
             &*recovered,
             "should have recovered both records",
         );
@@ -132,15 +137,62 @@ fn wal_pruning_sealed_fragments_preserves_recovery() -> hwal::Result<()> {
 
     let mut recovered = Vec::new();
     for record in recovery.by_ref() {
-        recovered.push(record?.payload().to_vec());
+        let record = record?;
+        recovered.push((record.fragment_id(), record.payload().to_vec()));
     }
     recovery.finish()?;
 
     assert_eq!(
         recovered,
-        [b"retained 2".to_vec(), b"retained 3".to_vec()],
+        [(2, b"retained 2".to_vec()), (3, b"retained 3".to_vec())],
         "recovery should continue after sealed fragments are pruned",
     );
+
+    Ok(())
+}
+
+#[test_log::test]
+fn wal_finish_after_partial_recovery_fails() -> hwal::Result<()> {
+    let dir = tempdir()?;
+
+    {
+        let mut wal = Wal::builder().create_new(dir.path())?;
+        wal.append(b"first")?;
+        wal.append(b"second")?;
+        wal.flush(SyncAll)?;
+    }
+
+    // NOTE: Stopping early means the end of the valid records is unknown,
+    // so `finish` must not touch the WAL
+    {
+        let mut wal = Wal::builder().open(dir.path())?;
+        let mut recovery = wal.recover()?;
+
+        assert_eq!(b"first", recovery.next().expect("should exist")?.payload());
+
+        assert!(matches!(
+            recovery.finish(),
+            Err(hwal::Error::IncompleteRecovery),
+        ));
+    }
+
+    {
+        let mut recovered = Vec::new();
+
+        let mut wal = Wal::builder().open(dir.path())?;
+        let mut recovery = wal.recover()?;
+
+        for record in recovery.by_ref() {
+            recovered.push(record?.payload().to_vec());
+        }
+        recovery.finish()?;
+
+        assert_eq!(
+            [b"first".to_vec(), b"second".to_vec()],
+            &*recovered,
+            "should still have both records",
+        );
+    }
 
     Ok(())
 }
