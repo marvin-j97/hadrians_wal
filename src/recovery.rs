@@ -257,7 +257,19 @@ impl Iterator for FragmentIter {
     type Item = crate::Result<Frame>;
 
     fn next(&mut self) -> Option<Self::Item> {
-        self.decode_next_record().transpose()
+        match self.decode_next_record() {
+            // NOTE: The fragment ends in the middle of a record, so its last write was torn;
+            // the fragment ends after the last complete record (`last_valid_pos`)
+            Err(crate::Error::Io(error)) if error.kind() == std::io::ErrorKind::UnexpectedEof => {
+                log::warn!(
+                    "WAL fragment #{} ends with a torn record after position {}",
+                    self.id,
+                    self.last_valid_pos,
+                );
+                None
+            }
+            result => result.transpose(),
+        }
     }
 }
 

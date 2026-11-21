@@ -72,6 +72,44 @@ fn garbage_tail_is_truncated() -> crate::Result<()> {
     Ok(())
 }
 
+/// A torn (partially written) last record must not fail recovery
+#[test]
+fn torn_tail_record_is_truncated() -> crate::Result<()> {
+    let dir = tempdir()?;
+
+    let valid_size = {
+        let mut wal = Wal::builder().create_new(dir.path())?;
+        wal.append(b"1")?;
+        wal.flush(SyncAll)?;
+        let valid_size = wal.active_fragment_size();
+        wal.append(b"2")?;
+        valid_size
+    };
+
+    // Cut off the last byte of the second record, as if it was only partially written
+    {
+        let file = OpenOptions::new()
+            .write(true)
+            .open(dir.path().join("0.hwal"))?;
+        file.set_len(file.metadata()?.len() - 1)?;
+    }
+
+    let mut wal = Wal::builder().open(dir.path())?;
+    let mut recovery = wal.recover()?;
+
+    let mut recovered = Vec::new();
+
+    for record in recovery.by_ref() {
+        recovered.push(record?.payload().to_vec());
+    }
+    recovery.finish()?;
+
+    assert_eq!(vec![b"1".to_vec()], recovered);
+    assert_eq!(valid_size, wal.active_fragment_size());
+
+    Ok(())
+}
+
 #[test]
 fn garbage_tail_in_sealed_fragment_is_ignored() -> crate::Result<()> {
     let dir = tempdir()?;
