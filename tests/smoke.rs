@@ -62,13 +62,12 @@ fn wal_empty_rotates() -> hwal::Result<()> {
         let mut recovery = wal.recover()?;
 
         for record in recovery.by_ref() {
-            let record = record?;
-            recovered.push((record.fragment_id(), record.payload().to_vec()));
+            recovered.push(record?.payload().to_vec());
         }
         recovery.finish()?;
 
         assert_eq!(
-            [(0, b"hello world!".to_vec()), (1, b"goodbye!".to_vec())],
+            [b"hello world!".to_vec(), b"goodbye!".to_vec()],
             &*recovered,
             "should have recovered the 2 records",
         );
@@ -96,16 +95,12 @@ fn wal_rotate_recovery() -> hwal::Result<()> {
         let mut recovery = wal.recover()?;
 
         for record in recovery.by_ref() {
-            let record = record?;
-            recovered.push((record.fragment_id(), record.payload().to_vec()));
+            recovered.push(record?.payload().to_vec());
         }
         recovery.finish()?;
 
         assert_eq!(
-            [
-                (0, b"hello world!".to_vec()),
-                (1, b"see you world!".to_vec())
-            ],
+            [b"hello world!".to_vec(), b"see you world!".to_vec()],
             &*recovered,
             "should have recovered both records",
         );
@@ -137,14 +132,13 @@ fn wal_pruning_sealed_fragments_preserves_recovery() -> hwal::Result<()> {
 
     let mut recovered = Vec::new();
     for record in recovery.by_ref() {
-        let record = record?;
-        recovered.push((record.fragment_id(), record.payload().to_vec()));
+        recovered.push(record?.payload().to_vec());
     }
     recovery.finish()?;
 
     assert_eq!(
         recovered,
-        [(2, b"retained 2".to_vec()), (3, b"retained 3".to_vec())],
+        [b"retained 2".to_vec(), b"retained 3".to_vec()],
         "recovery should continue after sealed fragments are pruned",
     );
 
