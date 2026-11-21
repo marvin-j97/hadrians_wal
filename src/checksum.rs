@@ -7,12 +7,6 @@ pub struct ChecksummedWriter<W: std::io::Write> {
     hasher: xxhash_rust::xxh3::Xxh3Default,
 }
 
-impl<W: std::io::Write + std::io::Seek> std::io::Seek for ChecksummedWriter<W> {
-    fn seek(&mut self, pos: std::io::SeekFrom) -> std::io::Result<u64> {
-        self.inner.seek(pos)
-    }
-}
-
 impl<W: std::io::Write> ChecksummedWriter<W> {
     pub fn new(writer: W) -> Self {
         Self {
