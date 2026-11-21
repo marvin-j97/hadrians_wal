@@ -89,6 +89,7 @@ pub struct Builder(Options);
 impl Builder {
     /// Preallocates bytes in a file to avoid metadata updates.
     #[must_use]
+    #[doc(hidden)]
     pub fn with_preallocation_bytes(mut self, bytes: u64) -> Self {
         self.0.preallocation_bytes = bytes;
         self

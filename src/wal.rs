@@ -143,6 +143,7 @@ impl Wal {
     /// Returns the paths of the sealed (non-active) WAL fragments, oldest first.
     ///
     /// Sealed fragments are never written to again.
+    #[doc(hidden)]
     pub fn sealed_fragment_paths(&self) -> impl Iterator<Item = PathBuf> + '_ {
         self.sealed_fragments
             .iter()
