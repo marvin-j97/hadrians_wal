@@ -385,6 +385,41 @@ fn recovery_restores_sealed_fragments() -> crate::Result<()> {
 }
 
 #[test]
+fn recovery_reports_fragment_open_error() -> crate::Result<()> {
+    let dir = tempdir()?;
+
+    {
+        let mut wal = Wal::builder().create_new(dir.path())?;
+        wal.append(b"0")?;
+        wal.rotate()?;
+        wal.append(b"1")?;
+        wal.rotate()?;
+        wal.append(b"2")?;
+        wal.flush(SyncAll)?;
+    }
+
+    let mut wal = Wal::builder().open(dir.path())?;
+    let mut recovery = wal.recover()?;
+
+    // Remove a sealed fragment after it was listed, so opening it fails during replay
+    std::fs::remove_file(dir.path().join("1.hwal"))?;
+
+    assert!(matches!(recovery.next(), Some(Ok(record)) if record.payload() == b"0"));
+
+    assert!(
+        matches!(
+            recovery.next(),
+            Some(Err(crate::Error::Io(e))) if e.kind() == std::io::ErrorKind::NotFound,
+        ),
+        "should report the missing fragment",
+    );
+
+    assert!(recovery.next().is_none(), "replay should be fused");
+
+    Ok(())
+}
+
+#[test]
 fn wal_detects_gap_after_first_fragment_is_truncated() -> crate::Result<()> {
     let dir = tempdir()?;
 

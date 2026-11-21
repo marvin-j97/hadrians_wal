@@ -68,16 +68,21 @@ impl Iterator for Replay {
                 Frame::Skipped(seqno) => ReplayItem::Skipped(seqno),
             }))
         } else {
-            let next_id = self.fragments.pop_front();
+            let next = match self
+                .fragments
+                .pop_front()
+                .map(|id| FragmentIter::new(&self.path, id, &*self.name_strategy, self.mode))
+                .transpose()
+            {
+                Ok(next) => next,
+                Err(e) => {
+                    // NOTE: Fuse the replay, we cannot continue past a fragment that cannot be opened
+                    self.inner = None;
+                    return Some(Err(e));
+                }
+            };
 
-            // TODO: handle error
-            let prev = std::mem::replace(
-                &mut self.inner,
-                next_id.map(|id| {
-                    FragmentIter::new(&self.path, id, &*self.name_strategy, self.mode).expect("fix")
-                }),
-            )
-            .expect("should exist");
+            let prev = std::mem::replace(&mut self.inner, next).expect("should exist");
 
             Some(Ok(ReplayItem::EndFragment(prev)))
         }
