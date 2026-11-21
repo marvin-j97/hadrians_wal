@@ -51,18 +51,13 @@ impl NameStrategy for DefaultNameStrategy {
 #[doc(hidden)]
 #[derive(Copy, Clone, Debug, Default, Eq, PartialEq)]
 pub enum RecoveryMode {
-    /// The tail of the active fragment is truncated if it is garbage (a torn write or
-    /// preallocated space); the tail of a sealed fragment just ends that fragment (missing
-    /// records are detected by the sequence numbers). A corrupted record is an error.
+    /// Ignores trailing corruption and recovers up to the last valid record
     #[default]
     TolerateCorruptTail,
 
     /// Recovers as much as possible: a record with
     /// a valid frame header and a corrupted payload (checksum mismatch) is discarded,
-    /// and recovery continues with the next record.
-    ///
-    /// NOTE: The frame header (which has its own checksum) still has to be valid,
-    /// because it tells where the next record starts.
+    /// and recovery continues with the next record
     SkipCorrupted,
 }
 
