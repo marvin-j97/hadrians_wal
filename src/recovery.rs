@@ -97,10 +97,11 @@ impl Iterator for Replay {
 pub struct Recovery<'a> {
     wal: &'a mut Wal,
 
-    pub(crate) current_fragment: FragmentId,
     pub(crate) highest_seqno: Option<SeqNo>,
     pub(crate) last_valid_pos: u64,
     pub(crate) base_seqno: u64,
+
+    /// Sealed fragments to replay
     pub(crate) sealed_fragments: VecDeque<FragmentId>,
 
     replay: Replay,
@@ -218,30 +219,28 @@ impl<'a> Recovery<'a> {
 
         let fragment_paths = collect_fragment_files(path, &**name_strategy)?;
 
+        let fragment_ids = fragment_paths
+            .iter()
+            .map(|dirent| name_strategy.extract_id(&dirent.file_name()))
+            .collect::<VecDeque<_>>();
+
+        // NOTE: All but the last (active) fragment are sealed
+        let mut sealed_fragments = fragment_ids.clone();
+        sealed_fragments.pop_back();
+
         let replay = Replay::new(
             path.to_path_buf(),
-            fragment_paths
-                .iter()
-                .map(|dirent| name_strategy.extract_id(&dirent.file_name()))
-                .collect::<VecDeque<_>>(),
+            fragment_ids,
             name_strategy.clone(),
             wal.opts.recovery_mode,
         )?;
 
         Ok(Self {
-            current_fragment: fragment_paths
-                .last()
-                .map(|dirent| name_strategy.extract_id(&dirent.file_name()))
-                .unwrap_or_default(),
             highest_seqno: None,
             last_valid_pos: 0,
             base_seqno: 0,
 
-            sealed_fragments: fragment_paths
-                .iter()
-                .take(fragment_paths.len().saturating_sub(1))
-                .map(|dirent| name_strategy.extract_id(&dirent.file_name()))
-                .collect::<VecDeque<_>>(),
+            sealed_fragments,
 
             replay,
 
