@@ -19,6 +19,9 @@ struct Replay {
     inner: Option<FragmentReader>,
     name_strategy: Arc<dyn NameStrategy>,
     mode: RecoveryMode,
+
+    /// The seqno the next record has to have (unknown before the first record)
+    next_seqno: Option<SeqNo>,
 }
 
 impl Replay {
@@ -40,6 +43,7 @@ impl Replay {
             inner,
             name_strategy,
             mode,
+            next_seqno: None,
         })
     }
 }
@@ -47,8 +51,8 @@ impl Replay {
 enum ReplayItem {
     Record(Record),
 
-    /// A record with a corrupted payload was discarded (see [`RecoveryMode::SkipCorruptedPayloads`])
-    Skipped(SeqNo),
+    /// A record with a corrupted payload was discarded (see [`RecoveryMode::SkipCorrupted`])
+    Skipped,
 
     EndFragment(FragmentReader),
 }
@@ -58,9 +62,28 @@ impl Iterator for Replay {
 
     fn next(&mut self) -> Option<Self::Item> {
         if let Some(frame) = self.inner.as_mut()?.next() {
-            Some(frame.map(|frame| match frame {
-                Frame::Record(record) => ReplayItem::Record(record),
-                Frame::Skipped(seqno) => ReplayItem::Skipped(seqno),
+            Some(frame.and_then(|frame| match frame {
+                Frame::Record(record) => {
+                    // NOTE: Every record has to directly follow the previous one,
+                    // otherwise a record is missing
+                    if let Some(expected) = self.next_seqno {
+                        if record.seqno() != expected {
+                            return Err(crate::Error::SequenceGap(expected));
+                        }
+                    }
+
+                    self.next_seqno = Some(record.seqno() + 1);
+
+                    Ok(ReplayItem::Record(record))
+                }
+                Frame::Skipped(seqno) => {
+                    // NOTE: The record is discarded, but its seqno still counts, so the next
+                    // record follows it (the fragment reader already checked that `seqno`
+                    // is the expected one)
+                    self.next_seqno = Some(seqno + 1);
+
+                    Ok(ReplayItem::Skipped)
+                }
             }))
         } else {
             let next = match self
@@ -98,7 +121,12 @@ pub struct Recovery<'a> {
     wal: &'a mut Wal,
 
     pub(crate) highest_seqno: Option<SeqNo>,
+
+    /// The last valid position, which the file will be truncated to
+    /// in case of a corrupted tail
     pub(crate) last_valid_pos: u64,
+
+    /// The base seqno
     pub(crate) base_seqno: u64,
 
     /// Sealed fragments to replay
@@ -106,10 +134,14 @@ pub struct Recovery<'a> {
 
     replay: Replay,
 
-    expected_seqno: Option<SeqNo>,
-
     /// Records discarded because of a corrupted payload
     skipped_count: usize,
+
+    /// All records were replayed
+    done: bool,
+
+    /// Replay returned an error, so it cannot continue
+    failed: bool,
 }
 
 pub fn find_active_fragment_file(
@@ -152,20 +184,7 @@ fn collect_fragment_files(
 }
 
 impl Recovery<'_> {
-    /// Checks that `seqno` directly follows the previous record, so no record is missing.
-    fn check_seqno(&mut self, seqno: SeqNo) -> crate::Result<()> {
-        if let Some(expected) = self.expected_seqno {
-            if seqno != expected {
-                return Err(crate::Error::SequenceGap(expected));
-            }
-        }
-
-        self.expected_seqno = Some(seqno + 1);
-        Ok(())
-    }
-
-    /// Returns the number of records that were discarded because of a corrupted payload
-    /// (see [`RecoveryMode::SkipCorruptedPayloads`]).
+    /// Returns the number of records that were discarded because of a corrupted payload.
     #[doc(hidden)]
     #[must_use]
     pub fn skipped_count(&self) -> usize {
@@ -177,24 +196,28 @@ impl Iterator for Recovery<'_> {
     type Item = crate::Result<Record>;
 
     fn next(&mut self) -> Option<Self::Item> {
+        if self.failed {
+            return None;
+        }
+
+        let item = self.next_record();
+
+        match &item {
+            None => self.done = true,
+            Some(Err(_)) => self.failed = true,
+            Some(Ok(_)) => {}
+        }
+
+        item
+    }
+}
+
+impl Recovery<'_> {
+    fn next_record(&mut self) -> Option<crate::Result<Record>> {
         loop {
             match self.replay.next()? {
-                Ok(ReplayItem::Record(record)) => {
-                    if let Err(e) = self.check_seqno(record.seqno()) {
-                        return Some(Err(e));
-                    }
-
-                    return Some(Ok(record));
-                }
-                Ok(ReplayItem::Skipped(seqno)) => {
-                    // NOTE: The record is discarded, but its seqno still counts,
-                    // so the skip itself is not a gap
-                    if let Err(e) = self.check_seqno(seqno) {
-                        return Some(Err(e));
-                    }
-
-                    self.skipped_count += 1;
-                }
+                Ok(ReplayItem::Record(record)) => return Some(Ok(record)),
+                Ok(ReplayItem::Skipped) => self.skipped_count += 1,
                 Ok(ReplayItem::EndFragment(fragment)) => {
                     if let Some(seqno) = fragment.get_highest_seqno() {
                         self.highest_seqno = Some(seqno);
@@ -244,14 +267,26 @@ impl<'a> Recovery<'a> {
 
             replay,
 
-            expected_seqno: None,
             skipped_count: 0,
+            done: false,
+            failed: false,
 
             wal,
         })
     }
 
+    /// Finishes recovery.
+    ///
+    /// # Errors
+    ///
+    /// Errors if an I/O error occurred.
+    ///
+    /// Returns [`crate::Error::IncompleteRecovery`], if not all records were replayed.
     pub fn finish(self) -> crate::Result<()> {
+        if self.failed || !self.done {
+            return Err(crate::Error::IncompleteRecovery);
+        }
+
         let prealloc_bytes = self.wal.opts.preallocation_bytes;
 
         let file = self.wal.writer().get_mut();
