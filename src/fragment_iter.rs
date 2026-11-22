@@ -185,8 +185,11 @@ impl FragmentReader {
 
             // NOTE: The header checksum is only 16 bits, so garbage can pass it by chance.
             // A real record with a corrupted payload still has the next seqno (the seqno is
-            // covered by the header checksum), so a frame with another seqno is garbage
-            if expected_seqno.is_some_and(|expected| seqno != expected) {
+            // covered by the header checksum), so a frame with another seqno is garbage.
+            //
+            // Without an expected seqno (the first record of the WAL), it cannot be told apart
+            // from garbage, so it ends the fragment (`SkipCorrupted` is best effort)
+            if expected_seqno != Some(seqno) {
                 log::trace!(
                     "WAL fragment #{} ends at an invalid record after position {} (unexpected seqno {seqno})",
                     self.id,

@@ -910,10 +910,11 @@ mod skip_corrupted {
         Ok(())
     }
 
-    /// The first record of a fragment carries its base seqno; discarding its payload
-    /// must not change the seqnos of the following records
+    /// The first record of the WAL has no expected seqno, so a corrupted one cannot be
+    /// told apart from garbage that passed the header checksum: it ends the fragment
+    /// instead of being skipped (`SkipCorrupted` is best effort)
     #[test]
-    fn discards_first_record_of_fragment() -> crate::Result<()> {
+    fn corrupted_first_record_of_wal_ends_fragment() -> crate::Result<()> {
         let dir = tempdir()?;
 
         {
@@ -926,8 +927,9 @@ mod skip_corrupted {
         corrupt_bytes(&dir.path().join("0.hwal"), b"payload-one")?;
 
         let (recovered, skipped) = recover_all(dir.path(), RecoveryMode::SkipCorrupted)?;
-        assert_eq!(vec![(1, b"payload-two".to_vec())], recovered);
-        assert_eq!(1, skipped);
+        assert_eq!(Vec::<(SeqNo, Vec<u8>)>::new(), recovered);
+        assert_eq!(0, skipped);
+        assert_eq!(0, std::fs::metadata(dir.path().join("0.hwal"))?.len());
 
         Ok(())
     }
