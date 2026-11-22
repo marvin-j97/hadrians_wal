@@ -3,25 +3,20 @@
 // (found in the LICENSE-* files in the repository)
 
 use std::collections::VecDeque;
-use std::fs::{DirEntry, File};
-use std::hash::Hasher;
-use std::io::{BufReader, Read, Seek};
+use std::fs::DirEntry;
+use std::io::Seek;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use byteorder::{ReadBytesExt, LE};
-use varint_rs::VarintReader;
-
 use crate::builder::{NameStrategy, RecoveryMode};
-use crate::checksum::ChecksummedReader;
-use crate::io::CountingReader;
+use crate::fragment_iter::{FragmentReader, Frame};
 use crate::record::Record;
-use crate::{FragmentId, SeqNo, Wal, HEADER};
+use crate::{FragmentId, SeqNo, Wal};
 
 struct Replay {
     path: PathBuf,
     fragments: VecDeque<FragmentId>,
-    inner: Option<FragmentIter>,
+    inner: Option<FragmentReader>,
     name_strategy: Arc<dyn NameStrategy>,
     mode: RecoveryMode,
 }
@@ -37,7 +32,7 @@ impl Replay {
             .pop_front()
             .expect("should have at least one fragment");
 
-        let inner = Some(FragmentIter::new(&path, id, &*name_strategy, mode)?);
+        let inner = Some(FragmentReader::new(&path, id, &*name_strategy, mode, None)?);
 
         Ok(Self {
             path,
@@ -55,7 +50,7 @@ enum ReplayItem {
     /// A record with a corrupted payload was discarded (see [`RecoveryMode::SkipCorruptedPayloads`])
     Skipped(SeqNo),
 
-    EndFragment(FragmentIter),
+    EndFragment(FragmentReader),
 }
 
 impl Iterator for Replay {
@@ -71,7 +66,15 @@ impl Iterator for Replay {
             let next = match self
                 .fragments
                 .pop_front()
-                .map(|id| FragmentIter::new(&self.path, id, &*self.name_strategy, self.mode))
+                .map(|id| {
+                    FragmentReader::new(
+                        &self.path,
+                        id,
+                        &*self.name_strategy,
+                        self.mode,
+                        self.next_seqno,
+                    )
+                })
                 .transpose()
             {
                 Ok(next) => next,
@@ -82,193 +85,10 @@ impl Iterator for Replay {
                 }
             };
 
+            #[expect(clippy::expect_used, reason = "at least one iterator should exist")]
             let prev = std::mem::replace(&mut self.inner, next).expect("should exist");
 
             Some(Ok(ReplayItem::EndFragment(prev)))
-        }
-    }
-}
-
-/// A decoded WAL frame
-pub(crate) enum Frame {
-    Record(Record),
-
-    /// The frame header is valid, but the payload is corrupted, so it was discarded
-    Skipped(SeqNo),
-}
-
-/// A WAL fragment
-pub(crate) struct FragmentIter {
-    id: FragmentId,
-    reader: BufReader<File>,
-    highest_seqno: u64,
-    item_count: usize,
-    last_valid_pos: u64,
-    base_seqno: u64,
-    mode: RecoveryMode,
-}
-
-impl FragmentIter {
-    pub(crate) fn new(
-        path: &Path,
-        id: FragmentId,
-        name_strategy: &dyn NameStrategy,
-        mode: RecoveryMode,
-    ) -> crate::Result<Self> {
-        let path = name_strategy.fmt(path, id);
-
-        log::trace!("Opening fragment reader at {}", path.display());
-        let file = File::open(path)?;
-
-        Ok(Self {
-            id,
-            reader: BufReader::new(file),
-            highest_seqno: 0,
-            item_count: 0,
-            last_valid_pos: 0,
-            base_seqno: 0,
-            mode,
-        })
-    }
-
-    fn last_valid_pos(&self) -> u64 {
-        self.last_valid_pos
-    }
-
-    fn get_highest_seqno(&self) -> Option<SeqNo> {
-        if self.item_count == 0 {
-            None
-        } else {
-            Some(self.highest_seqno)
-        }
-    }
-
-    fn base_seqno(&self) -> u64 {
-        self.base_seqno
-    }
-
-    fn decode_next_record(&mut self) -> crate::Result<Option<Frame>> {
-        let mut header = [0; 4];
-
-        let mut counter = CountingReader::new(&mut self.reader);
-
-        // Decode header
-        let mut reader = ChecksummedReader::new(&mut counter);
-
-        match reader.read_exact(&mut header) {
-            Ok(()) => {}
-            Err(error) if error.kind() == std::io::ErrorKind::UnexpectedEof => {
-                return Ok(None);
-            }
-            Err(error) => return Err(error.into()),
-        }
-
-        // Fragments are preallocated, so the unwritten tail is zero-filled.
-        if header == [0; 4] {
-            return Ok(None);
-        }
-
-        if header != HEADER {
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::InvalidData,
-                "invalid WAL record header",
-            )
-            .into());
-        }
-
-        let seqno = if self.item_count == 0 {
-            reader.read_u64::<LE>().inspect(|seqno| {
-                self.base_seqno = *seqno;
-            })?
-        } else {
-            reader.read_u64_varint()? + self.base_seqno
-        };
-
-        let expected_hash = reader.read_u32::<LE>()?;
-
-        let payload_len = reader
-            .read_u64_varint()?
-            .try_into()
-            .expect("should fit into usize");
-
-        #[expect(
-            clippy::cast_possible_truncation,
-            reason = "we purposefully only use the lower 16 bits of the hash"
-        )]
-        let checksum = reader.checksum() as u16;
-
-        let counter = reader.into_inner();
-
-        {
-            let expected_header_checksum = counter.read_u16::<LE>()?;
-
-            if checksum != expected_header_checksum {
-                return Err(std::io::Error::new(
-                    std::io::ErrorKind::InvalidData,
-                    "WAL record checksum mismatch",
-                )
-                .into());
-            }
-        }
-
-        let mut payload = vec![0; payload_len];
-        counter.read_exact(&mut payload)?;
-
-        let mut hasher = xxhash_rust::xxh3::Xxh3Default::default();
-        hasher.write(&payload);
-
-        #[expect(
-            clippy::cast_possible_truncation,
-            reason = "we purposefully only use the lower 32 bits of the hash"
-        )]
-        let payload_is_valid = hasher.digest() as u32 == expected_hash;
-
-        if !payload_is_valid && self.mode != RecoveryMode::SkipCorrupted {
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::InvalidData,
-                "WAL record checksum mismatch",
-            )
-            .into());
-        }
-
-        // NOTE: Even a discarded record moves the position and seqno forward:
-        // its frame is valid, so the next record starts right after it
-        self.item_count += 1;
-        self.highest_seqno = seqno;
-        self.last_valid_pos += counter.count() as u64;
-
-        if !payload_is_valid {
-            log::warn!(
-                "Discarding WAL record #{seqno} in fragment #{} (payload checksum mismatch)",
-                self.id,
-            );
-            return Ok(Some(Frame::Skipped(seqno)));
-        }
-
-        Ok(Some(Frame::Record(Record {
-            payload,
-            seqno,
-            fragment_id: self.id,
-        })))
-    }
-}
-
-impl Iterator for FragmentIter {
-    type Item = crate::Result<Frame>;
-
-    fn next(&mut self) -> Option<Self::Item> {
-        match self.decode_next_record() {
-            // NOTE: The fragment ends in the middle of a record, so its last write was torn;
-            // the fragment ends after the last complete record (`last_valid_pos`)
-            Err(crate::Error::Io(error)) if error.kind() == std::io::ErrorKind::UnexpectedEof => {
-                log::warn!(
-                    "WAL fragment #{} ends with a torn record after position {}",
-                    self.id,
-                    self.last_valid_pos,
-                );
-                None
-            }
-            result => result.transpose(),
         }
     }
 }
