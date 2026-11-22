@@ -55,6 +55,14 @@ impl Wal {
         &mut self.writer
     }
 
+    /// Makes an existing fragment the active fragment (when recovery cut off newer fragments).
+    pub(crate) fn set_active_fragment(&mut self, id: FragmentId) -> crate::Result<()> {
+        let path = self.opts.name_strategy.fmt(&self.path, id);
+        self.writer = BufWriter::new(OpenOptions::new().write(true).open(path)?);
+        self.current_fragment = id;
+        Ok(())
+    }
+
     /// Prepares a write-ahead log replay.
     ///
     /// # Errors

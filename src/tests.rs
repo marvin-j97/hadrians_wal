@@ -406,6 +406,132 @@ fn wal_preallocates_fragments() -> crate::Result<()> {
     Ok(())
 }
 
+/// If the first record of the WAL is corrupted, there is no seqno to check the newer
+/// fragments against, so their records must not be recovered as if nothing was lost.
+/// Instead, the valid records end there, and the WAL continues after them
+#[test]
+fn corrupted_first_record_invalidates_newer_fragments() -> crate::Result<()> {
+    for mode in [
+        RecoveryMode::TolerateCorruptTail,
+        RecoveryMode::SkipCorrupted,
+    ] {
+        let dir = tempdir()?;
+
+        let first_record_size = {
+            let mut wal = Wal::builder().create_new(dir.path())?;
+            wal.append(b"1")?;
+            let first_record_size = wal.active_fragment_size();
+
+            wal.append(b"2")?;
+            wal.rotate()?;
+
+            wal.append(b"3")?;
+            wal.flush(SyncAll)?;
+
+            first_record_size
+        };
+
+        // Corrupt the payload of the first record of the WAL
+        {
+            let mut file = OpenOptions::new()
+                .write(true)
+                .open(dir.path().join("0.hwal"))?;
+
+            file.seek(SeekFrom::Start(first_record_size - 1))?;
+            file.write_all(b"$")?;
+            file.sync_all()?;
+        }
+
+        {
+            let mut wal = Wal::builder().with_recovery_mode(mode).open(dir.path())?;
+            let mut recovery = wal.recover()?;
+
+            let mut recovered = Vec::new();
+
+            for record in recovery.by_ref() {
+                recovered.push(record?.payload().to_vec());
+            }
+            recovery.finish()?;
+
+            assert_eq!(
+                Vec::<Vec<u8>>::new(),
+                recovered,
+                "{mode:?}: records after the corrupted first record must not be recovered",
+            );
+
+            // NOTE: The newer fragment is cut off, the WAL continues in the first fragment
+            assert!(!dir.path().join("1.hwal").exists());
+            assert_eq!(0, wal.active_fragment_id());
+            assert_eq!(0, wal.active_fragment_size());
+            assert_eq!(0, wal.sealed_fragment_count());
+
+            wal.append(b"4")?;
+            wal.flush(SyncAll)?;
+        }
+
+        let mut wal = Wal::builder().with_recovery_mode(mode).open(dir.path())?;
+        let mut recovery = wal.recover()?;
+
+        let mut recovered = Vec::new();
+
+        for record in recovery.by_ref() {
+            recovered.push(record?.payload().to_vec());
+        }
+        recovery.finish()?;
+
+        assert_eq!(vec![b"4".to_vec()], recovered, "{mode:?}");
+    }
+
+    Ok(())
+}
+
+/// Check that cutting off the newer fragments is idempotent
+#[test]
+fn interrupted_cut_off_of_newer_fragments_is_finished() -> crate::Result<()> {
+    let dir = tempdir()?;
+
+    let first_record_size = {
+        let mut wal = Wal::builder().create_new(dir.path())?;
+        wal.append(b"1")?;
+        let first_record_size = wal.active_fragment_size();
+
+        wal.rotate()?;
+        wal.append(b"2")?;
+
+        wal.rotate()?;
+        wal.append(b"3")?;
+        wal.flush(SyncAll)?;
+
+        first_record_size
+    };
+
+    // Corrupt the payload of the first record of the WAL
+    {
+        let mut file = OpenOptions::new()
+            .write(true)
+            .open(dir.path().join("0.hwal"))?;
+
+        file.seek(SeekFrom::Start(first_record_size - 1))?;
+        file.write_all(b"$")?;
+        file.sync_all()?;
+    }
+
+    // NOTE: As if a crash happened during the cut off, after only one removal was durable
+    std::fs::remove_file(dir.path().join("1.hwal"))?;
+
+    let mut wal = Wal::builder().open(dir.path())?;
+    let mut recovery = wal.recover()?;
+
+    assert!(recovery.next().is_none());
+    recovery.finish()?;
+
+    assert!(!dir.path().join("2.hwal").exists());
+    assert_eq!(0, wal.active_fragment_id());
+    assert_eq!(0, wal.active_fragment_size());
+
+    Ok(())
+}
+
 /// A corrupted record in the active fragment is the end of the valid records,
 /// so it and everything after it is cut off
 #[test]

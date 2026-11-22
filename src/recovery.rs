@@ -9,7 +9,8 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use crate::builder::{NameStrategy, RecoveryMode};
-use crate::fragment_iter::{FragmentReader, Frame};
+use crate::file::fsync_directory;
+use crate::fragment_reader::{FragmentReader, Frame};
 use crate::record::Record;
 use crate::{FragmentId, SeqNo, Wal};
 
@@ -86,6 +87,17 @@ impl Iterator for Replay {
                 }
             }))
         } else {
+            // NOTE: A sealed fragment is never empty (an empty fragment is not rotated), so if
+            // a sealed fragment ends before any record was replayed, it starts with an invalid
+            // record.
+            //
+            // Without a seqno to check the newer fragments against, records lost there
+            // would go unnoticed, so the valid records end here, and the newer fragments are
+            // cut off (by `finish`)
+            if self.next_seqno.is_none() && !self.fragments.is_empty() {
+                self.fragments.clear();
+            }
+
             let next = match self
                 .fragments
                 .pop_front()
@@ -131,6 +143,9 @@ pub struct Recovery<'a> {
 
     /// Sealed fragments to replay
     pub(crate) sealed_fragments: VecDeque<FragmentId>,
+
+    /// The last replayed fragment, which holds the end of the valid records
+    last_fragment: FragmentId,
 
     replay: Replay,
 
@@ -225,6 +240,7 @@ impl Recovery<'_> {
 
                     self.last_valid_pos = fragment.last_valid_pos();
                     self.base_seqno = fragment.base_seqno();
+                    self.last_fragment = fragment.id();
                 }
                 Err(e) => return Some(Err(e)),
             }
@@ -264,6 +280,7 @@ impl<'a> Recovery<'a> {
             base_seqno: 0,
 
             sealed_fragments,
+            last_fragment: 0,
 
             replay,
 
@@ -282,9 +299,40 @@ impl<'a> Recovery<'a> {
     /// Errors if an I/O error occurred.
     ///
     /// Returns [`crate::Error::IncompleteRecovery`], if not all records were replayed.
-    pub fn finish(self) -> crate::Result<()> {
+    pub fn finish(mut self) -> crate::Result<()> {
         if self.failed || !self.done {
             return Err(crate::Error::IncompleteRecovery);
+        }
+
+        // NOTE: The valid records end before the newer fragments, so they are removed (newest first)
+        //
+        // The removal is made durable before that fragment is truncated, otherwise a crash
+        // could leave a valid-looking WAL with the newer fragments.
+        //
+        // NOTE: A full replay ends in the newest (active) fragment, so ending in an older one
+        // means the newer fragments were cut off. Fragment IDs are contiguous, but a previous,
+        // interrupted cut off may have left gaps, so missing fragments are fine.
+        let newest_fragment = self.wal.active_fragment_id();
+
+        if self.last_fragment != newest_fragment {
+            let path = self.wal.path().to_path_buf();
+            let name_strategy = self.wal.opts.name_strategy.clone();
+
+            self.wal.set_active_fragment(self.last_fragment)?;
+
+            for id in (self.last_fragment + 1..=newest_fragment).rev() {
+                log::warn!("Removing WAL fragment #{id}, it is after the end of the valid records");
+
+                match std::fs::remove_file(name_strategy.fmt(&path, id)) {
+                    Ok(()) => {}
+                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                    Err(error) => return Err(error.into()),
+                }
+            }
+            fsync_directory(&path)?;
+
+            let last_fragment = self.last_fragment;
+            self.sealed_fragments.retain(|&id| id < last_fragment);
         }
 
         let prealloc_bytes = self.wal.opts.preallocation_bytes;
