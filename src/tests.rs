@@ -1,72 +1,75 @@
+#![allow(clippy::expect_used, clippy::unwrap_used, clippy::indexing_slicing)]
+
 use std::fs::OpenOptions;
 use std::io::{Seek, SeekFrom, Write};
 
+use byteorder::{WriteBytesExt, LE};
 use tempfile::tempdir;
 use test_log::test;
+use varint_rs::VarintWriter;
 
 use super::*;
 use crate::DurabilityLevel::SyncAll;
 
 #[test]
 fn garbage_tail_is_truncated() -> crate::Result<()> {
-    let dir = tempdir()?;
+    // NOTE: Shorter and longer than the record magic, so the tail ends
+    // in the middle of the magic, or is read as an invalid record
+    for garbage in [&b"abc"[..], b"garbage!"] {
+        let dir = tempdir()?;
 
-    let valid_size = {
-        let mut wal = Wal::builder().create_new(dir.path())?;
-        wal.append(b"1")?;
-        wal.append(b"2")?;
-        wal.append(b"3")?;
-        wal.flush(SyncAll)?;
-        wal.active_fragment_size()
-    };
+        let valid_size = {
+            let mut wal = Wal::builder().create_new(dir.path())?;
+            wal.append(b"1")?;
+            wal.append(b"2")?;
+            wal.append(b"3")?;
+            wal.flush(SyncAll)?;
+            wal.active_fragment_size()
+        };
 
-    let garbage = b"abc";
+        {
+            let mut file = OpenOptions::new()
+                .write(true)
+                .open(dir.path().join("0.hwal"))?;
 
-    {
-        let mut file = OpenOptions::new()
-            .write(true)
-            .open(dir.path().join("0.hwal"))?;
-
-        file.seek(SeekFrom::Start(valid_size))?;
-        file.write_all(garbage)?;
-        file.set_len(valid_size + garbage.len() as u64)?;
-        file.sync_all()?;
-    }
-
-    {
-        let mut wal = Wal::builder().open(dir.path())?;
-        let mut recovery = wal.recover()?;
-
-        let mut recovered = Vec::new();
-
-        for record in recovery.by_ref() {
-            let record = record?;
-            recovered.push(record.payload().to_vec());
+            file.seek(SeekFrom::Start(valid_size))?;
+            file.write_all(garbage)?;
+            file.sync_all()?;
         }
-        recovery.finish()?;
 
-        assert_eq!(recovered, vec![b"1".to_vec(), b"2".to_vec(), b"3".to_vec()]);
+        {
+            let mut wal = Wal::builder().open(dir.path())?;
+            let mut recovery = wal.recover()?;
 
-        wal.append(b"4")?;
-        wal.flush(SyncAll)?;
-    }
+            let mut recovered = Vec::new();
 
-    for _ in 0..10 {
-        let mut wal = Wal::builder().open(dir.path())?;
-        let mut recovery = wal.recover()?;
+            for record in recovery.by_ref() {
+                recovered.push(record?.payload().to_vec());
+            }
+            recovery.finish()?;
 
-        let mut recovered = Vec::new();
+            assert_eq!(recovered, vec![b"1".to_vec(), b"2".to_vec(), b"3".to_vec()]);
 
-        for record in recovery.by_ref() {
-            let record = record?;
-            recovered.push(record.payload().to_vec());
+            wal.append(b"4")?;
+            wal.flush(SyncAll)?;
         }
-        recovery.finish()?;
 
-        assert_eq!(
-            recovered,
-            vec![b"1".to_vec(), b"2".to_vec(), b"3".to_vec(), b"4".to_vec()],
-        );
+        {
+            let mut wal = Wal::builder().open(dir.path())?;
+            let mut recovery = wal.recover()?;
+
+            let mut recovered = Vec::new();
+
+            for record in recovery.by_ref() {
+                recovered.push(record?.payload().to_vec());
+            }
+            recovery.finish()?;
+
+            assert_eq!(
+                recovered,
+                vec![b"1".to_vec(), b"2".to_vec(), b"3".to_vec(), b"4".to_vec()],
+            );
+        }
     }
 
     Ok(())
@@ -82,6 +85,7 @@ fn torn_tail_record_is_truncated() -> crate::Result<()> {
         wal.append(b"1")?;
         wal.flush(SyncAll)?;
         let valid_size = wal.active_fragment_size();
+
         wal.append(b"2")?;
         valid_size
     };
@@ -91,6 +95,7 @@ fn torn_tail_record_is_truncated() -> crate::Result<()> {
         let file = OpenOptions::new()
             .write(true)
             .open(dir.path().join("0.hwal"))?;
+
         file.set_len(file.metadata()?.len() - 1)?;
     }
 
@@ -110,23 +115,78 @@ fn torn_tail_record_is_truncated() -> crate::Result<()> {
     Ok(())
 }
 
+/// A last record whose header was only partially written in a preallocated fragment
+/// (the rest of the header is still zeros) must not fail recovery
 #[test]
-fn garbage_tail_in_sealed_fragment_is_ignored() -> crate::Result<()> {
+fn torn_tail_header_in_preallocated_fragment_is_truncated() -> crate::Result<()> {
+    let dir = tempdir()?;
+
+    let valid_size = {
+        let mut wal = Wal::builder()
+            .with_preallocation_bytes(4_096)
+            .create_new(dir.path())?;
+
+        wal.append(b"1")?;
+        wal.flush(SyncAll)?;
+        let valid_size = wal.active_fragment_size();
+
+        wal.append(b"2")?;
+
+        valid_size
+    };
+
+    // Only keep the magic bytes and the first seqno byte of the second record's header,
+    // as if the rest never reached the disk (shrinking and regrowing zero-fills it)
+    {
+        let file = OpenOptions::new()
+            .write(true)
+            .open(dir.path().join("0.hwal"))?;
+
+        file.set_len(valid_size + "HW\0\0".len() as u64 + 1)?;
+        file.set_len(4_096)?;
+        file.sync_all()?;
+    }
+
+    let mut wal = Wal::builder()
+        .with_preallocation_bytes(4_096)
+        .open(dir.path())?;
+    let mut recovery = wal.recover()?;
+
+    let mut recovered = Vec::new();
+
+    for record in recovery.by_ref() {
+        recovered.push(record?.payload().to_vec());
+    }
+    recovery.finish()?;
+
+    assert_eq!(vec![b"1".to_vec()], recovered);
+    assert_eq!(valid_size, wal.active_fragment_size());
+
+    Ok(())
+}
+
+/// A frame with a valid header checksum but a payload length above the limit is
+/// garbage, so it ends the fragment (instead of allocating the payload)
+#[test]
+fn too_large_payload_len_ends_fragment() -> crate::Result<()> {
     let dir = tempdir()?;
 
     let valid_size = {
         let mut wal = Wal::builder().create_new(dir.path())?;
         wal.append(b"1")?;
-        wal.append(b"2")?;
-        wal.append(b"3")?;
-        let valid_size = wal.active_fragment_size();
-        wal.rotate()?;
-        wal.append(b"4")?;
         wal.flush(SyncAll)?;
-        valid_size
+        wal.active_fragment_size()
     };
 
-    let garbage = b"abc";
+    // NOTE: The second record of a fragment: magic, seqno delta, payload hash, payload length
+    let mut frame = HEADER.to_vec();
+    frame.write_u64_varint(1)?;
+    frame.write_u32::<LE>(0)?;
+    frame.write_u64_varint(u64::MAX)?;
+
+    #[expect(clippy::cast_possible_truncation)]
+    let checksum = xxhash_rust::xxh3::xxh3_128(&frame) as u16;
+    frame.write_u16::<LE>(checksum)?;
 
     {
         let mut file = OpenOptions::new()
@@ -134,7 +194,7 @@ fn garbage_tail_in_sealed_fragment_is_ignored() -> crate::Result<()> {
             .open(dir.path().join("0.hwal"))?;
 
         file.seek(SeekFrom::Start(valid_size))?;
-        file.write_all(garbage)?;
+        file.write_all(&frame)?;
         file.sync_all()?;
     }
 
@@ -148,17 +208,142 @@ fn garbage_tail_in_sealed_fragment_is_ignored() -> crate::Result<()> {
     }
     recovery.finish()?;
 
-    assert_eq!(
-        recovered,
-        vec![b"1".to_vec(), b"2".to_vec(), b"3".to_vec(), b"4".to_vec()],
-    );
+    assert_eq!(vec![b"1".to_vec()], recovered);
+    assert_eq!(valid_size, wal.active_fragment_size());
 
-    let sealed_fragment = dir.path().join("0.hwal");
-    assert_eq!(
-        std::fs::metadata(&sealed_fragment)?.len(),
-        valid_size + garbage.len() as u64,
-    );
-    assert!(std::fs::read(sealed_fragment)?.ends_with(garbage));
+    Ok(())
+}
+
+/// Payloads above the limit cannot be appended, because recovery would discard them
+#[test]
+#[cfg(target_pointer_width = "64")]
+#[expect(clippy::cast_possible_truncation)]
+fn append_rejects_too_large_payload() -> crate::Result<()> {
+    let dir = tempdir()?;
+    let mut wal = Wal::builder().create_new(dir.path())?;
+
+    // NOTE: Zeroed memory is mapped lazily, so this does not use 1 GiB of RAM; hopefully
+    let payload = vec![0; MAX_PAYLOAD_LEN as usize + 1];
+
+    assert!(matches!(
+        wal.append(&payload),
+        Err(crate::Error::PayloadTooLarge),
+    ));
+    assert_eq!(0, wal.active_fragment_size());
+
+    Ok(())
+}
+
+/// Calling `finish` after recovery failed must not destroy durable records
+#[test]
+fn finish_after_recovery_error_keeps_data() -> crate::Result<()> {
+    let dir = tempdir()?;
+
+    let sealed_size = {
+        let mut wal = Wal::builder().create_new(dir.path())?;
+        wal.append(b"payload-one")?;
+        wal.append(b"payload-two")?;
+        let sealed_size = wal.active_fragment_size();
+        wal.rotate()?;
+
+        wal.append(b"payload-three")?;
+        wal.flush(SyncAll)?;
+        sealed_size
+    };
+
+    // Corrupt the last payload byte of the second record in the sealed fragment
+    // (not the tail of the WAL, so recovery has to fail with a sequence gap)
+    {
+        let mut file = OpenOptions::new()
+            .write(true)
+            .open(dir.path().join("0.hwal"))?;
+
+        file.seek(SeekFrom::Start(sealed_size - 1))?;
+        file.write_all(b"$")?;
+        file.sync_all()?;
+    }
+
+    let assert_recovery_fails = || -> crate::Result<()> {
+        let mut wal = Wal::builder().open(dir.path())?;
+        let mut recovery = wal.recover()?;
+
+        assert!(matches!(
+            recovery.next(),
+            Some(Ok(record)) if record.payload() == b"payload-one",
+        ));
+        assert!(matches!(
+            recovery.next(),
+            Some(Err(crate::Error::SequenceGap(1))),
+        ));
+
+        assert!(matches!(
+            recovery.finish(),
+            Err(crate::Error::IncompleteRecovery),
+        ));
+
+        Ok(())
+    };
+
+    assert_recovery_fails()?;
+
+    // Recovery has to see exactly the same WAL again
+    assert_recovery_fails()?;
+
+    Ok(())
+}
+
+#[test]
+fn garbage_tail_in_sealed_fragment_is_ignored() -> crate::Result<()> {
+    // NOTE: Shorter and longer than the record magic, so the tail ends
+    // in the middle of the magic, or is read as an invalid record
+    for garbage in [&b"abc"[..], b"garbage!"] {
+        let dir = tempdir()?;
+
+        let valid_size = {
+            let mut wal = Wal::builder().create_new(dir.path())?;
+            wal.append(b"1")?;
+            wal.append(b"2")?;
+            wal.append(b"3")?;
+            let valid_size = wal.active_fragment_size();
+
+            wal.rotate()?;
+            wal.append(b"4")?;
+            wal.flush(SyncAll)?;
+            valid_size
+        };
+
+        {
+            let mut file = OpenOptions::new()
+                .write(true)
+                .open(dir.path().join("0.hwal"))?;
+
+            file.seek(SeekFrom::Start(valid_size))?;
+            file.write_all(garbage)?;
+            file.sync_all()?;
+        }
+
+        let mut wal = Wal::builder().open(dir.path())?;
+        let mut recovery = wal.recover()?;
+
+        let mut recovered = Vec::new();
+
+        for record in recovery.by_ref() {
+            recovered.push(record?.payload().to_vec());
+        }
+        recovery.finish()?;
+
+        assert_eq!(
+            recovered,
+            vec![b"1".to_vec(), b"2".to_vec(), b"3".to_vec(), b"4".to_vec()],
+        );
+
+        let sealed_fragment = dir.path().join("0.hwal");
+        assert_eq!(
+            std::fs::metadata(&sealed_fragment)?.len(),
+            valid_size + garbage.len() as u64,
+        );
+        assert!(std::fs::read(sealed_fragment)?.ends_with(garbage));
+    }
 
     Ok(())
 }
@@ -221,26 +406,33 @@ fn wal_preallocates_fragments() -> crate::Result<()> {
     Ok(())
 }
 
+/// A corrupted record in the active fragment is the end of the valid records,
+/// so it and everything after it is cut off
 #[test]
-fn decoder_rejects_checksum_mismatch() -> crate::Result<()> {
+fn checksum_mismatch_in_active_fragment_is_truncated() -> crate::Result<()> {
     let dir = tempdir()?;
 
-    {
-        let mut wal = Wal::builder()
-            .with_preallocation_bytes(0)
-            .create_new(dir.path())?;
-        wal.append(b"hello world!")?;
-        wal.flush(SyncAll)?;
-    }
+    let (valid_size, corrupted_end) = {
+        let mut wal = Wal::builder().create_new(dir.path())?;
+        wal.append(b"1")?;
+        let valid_size = wal.active_fragment_size();
 
+        wal.append(b"corrupted")?;
+        let corrupted_end = wal.active_fragment_size();
+
+        wal.append(b"3")?;
+        wal.flush(SyncAll)?;
+
+        (valid_size, corrupted_end)
+    };
+
+    // Corrupt the last payload byte of the second record
     {
         let mut file = OpenOptions::new()
-            .read(true)
             .write(true)
             .open(dir.path().join("0.hwal"))?;
 
-        // Corrupt the last payload byte without depending on the record layout.
-        file.seek(SeekFrom::End(-1))?;
+        file.seek(SeekFrom::Start(corrupted_end - 1))?;
         file.write_all(b"$")?;
         file.sync_all()?;
     }
@@ -248,17 +440,21 @@ fn decoder_rejects_checksum_mismatch() -> crate::Result<()> {
     let mut wal = Wal::builder().open(dir.path())?;
     let mut recovery = wal.recover()?;
 
-    assert!(
-        matches!(
-            recovery.next(),
-            Some(Err(crate::Error::Io(error)))
-                if error.kind() == std::io::ErrorKind::InvalidData
-                    && error.to_string() == "WAL record checksum mismatch"
-        ),
-        "recovery should reject the checksum mismatch",
-    );
+    let mut recovered = Vec::new();
 
+    for record in recovery.by_ref() {
+        recovered.push(record?.payload().to_vec());
+    }
     recovery.finish()?;
+
+    assert_eq!(vec![b"1".to_vec()], recovered);
+    assert_eq!(valid_size, wal.active_fragment_size());
+
+    // NOTE: The valid record after the corrupted one was cut off as well
+    assert_eq!(
+        valid_size,
+        std::fs::metadata(dir.path().join("0.hwal"))?.len()
+    );
 
     Ok(())
 }
@@ -270,6 +466,7 @@ fn wal_rotate_continue_after_recovery() -> crate::Result<()> {
     {
         let mut wal = Wal::builder().create_new(dir.path())?;
         wal.append(b"hello world!")?;
+
         wal.rotate()?;
         wal.append(b"see you world!")?;
         wal.flush(SyncAll)?;
@@ -283,15 +480,20 @@ fn wal_rotate_continue_after_recovery() -> crate::Result<()> {
 
         for record in recovery.by_ref() {
             let record = record?;
-            recovered.push((record.seqno(), record.payload().to_vec()));
+
+            recovered.push((
+                record.fragment_id(),
+                record.seqno(),
+                record.payload().to_vec(),
+            ));
         }
 
         recovery.finish()?;
 
         assert_eq!(
             [
-                (0, b"hello world!".to_vec()),
-                (1, b"see you world!".to_vec()),
+                (0, 0, b"hello world!".to_vec()),
+                (1, 1, b"see you world!".to_vec()),
             ],
             &*recovered,
             "should have recovered both records",
@@ -310,15 +512,20 @@ fn wal_rotate_continue_after_recovery() -> crate::Result<()> {
 
         for record in recovery.by_ref() {
             let record = record?;
-            recovered.push((record.seqno(), record.payload().to_vec()));
+
+            recovered.push((
+                record.fragment_id(),
+                record.seqno(),
+                record.payload().to_vec(),
+            ));
         }
 
         assert_eq!(
             [
-                (0, b"hello world!".to_vec()),
-                (1, b"see you world!".to_vec()),
-                (2, b"1234".to_vec()),
-                (3, b"5678".to_vec()),
+                (0, 0, b"hello world!".to_vec()),
+                (1, 1, b"see you world!".to_vec()),
+                (1, 2, b"1234".to_vec()),
+                (1, 3, b"5678".to_vec()),
             ],
             &*recovered,
             "should have recovered all records",
@@ -326,6 +533,68 @@ fn wal_rotate_continue_after_recovery() -> crate::Result<()> {
 
         recovery.finish()?;
     }
+
+    Ok(())
+}
+
+/// Recovering right after a rotation (the active fragment is still empty)
+/// must continue the seqnos of the last sealed fragment
+#[test]
+fn recovery_with_empty_active_fragment() -> crate::Result<()> {
+    let dir = tempdir()?;
+
+    {
+        let mut wal = Wal::builder().create_new(dir.path())?;
+        wal.append(b"0")?;
+        wal.append(b"1")?;
+
+        wal.rotate()?;
+        wal.flush(SyncAll)?;
+    }
+
+    {
+        let mut wal = Wal::builder().open(dir.path())?;
+        let mut recovery = wal.recover()?;
+
+        let mut recovered = Vec::new();
+
+        for record in recovery.by_ref() {
+            recovered.push(record?.payload().to_vec());
+        }
+        recovery.finish()?;
+
+        assert_eq!(vec![b"0".to_vec(), b"1".to_vec()], recovered);
+        assert_eq!(1, wal.active_fragment_id());
+        assert_eq!(0, wal.active_fragment_size());
+
+        wal.append(b"2")?;
+        wal.flush(SyncAll)?;
+    }
+
+    let mut wal = Wal::builder().open(dir.path())?;
+    let mut recovery = wal.recover()?;
+
+    let mut recovered = Vec::new();
+
+    for record in recovery.by_ref() {
+        let record = record?;
+
+        recovered.push((
+            record.fragment_id(),
+            record.seqno(),
+            record.payload().to_vec(),
+        ));
+    }
+    recovery.finish()?;
+
+    assert_eq!(
+        vec![
+            (0, 0, b"0".to_vec()),
+            (0, 1, b"1".to_vec()),
+            (1, 2, b"2".to_vec()),
+        ],
+        recovered,
+    );
 
     Ok(())
 }
@@ -406,9 +675,8 @@ fn recovery_restores_sealed_fragments() -> crate::Result<()> {
     let mut wal = Wal::builder().open(dir.path())?;
     let mut recovery = wal.recover()?;
 
-    // Replay
-    for x in recovery.by_ref() {
-        x?;
+    for record in recovery.by_ref() {
+        record?;
     }
     recovery.finish()?;
 
@@ -429,8 +697,10 @@ fn recovery_reports_fragment_open_error() -> crate::Result<()> {
     {
         let mut wal = Wal::builder().create_new(dir.path())?;
         wal.append(b"0")?;
+
         wal.rotate()?;
         wal.append(b"1")?;
+
         wal.rotate()?;
         wal.append(b"2")?;
         wal.flush(SyncAll)?;
@@ -466,8 +736,10 @@ fn wal_detects_gap_after_first_fragment_is_truncated() -> crate::Result<()> {
         wal.append(b"0")?;
         wal.append(b"1")?;
         let first_fragment_size = wal.active_fragment_size();
+
         wal.append(b"2")?;
         wal.rotate()?;
+
         wal.append(b"3")?;
         wal.append(b"4")?;
         wal.flush(SyncAll)?;
@@ -475,32 +747,63 @@ fn wal_detects_gap_after_first_fragment_is_truncated() -> crate::Result<()> {
         first_fragment_size
     };
 
-    // Overwrite the first segment to create a gap in the sequence numbers
+    // Truncate the first fragment after the second record to create a gap in the sequence numbers
     {
         let first_fragment = OpenOptions::new()
             .write(true)
             .open(dir.path().join("0.hwal"))?;
+
         first_fragment.set_len(first_fragment_size)?;
         first_fragment.sync_all()?;
     }
 
     let mut wal = Wal::builder().open(dir.path())?;
     let mut recovery = wal.recover()?;
-    let mut found_gap = false;
 
-    for item in recovery.by_ref() {
-        if matches!(item, Err(crate::Error::SequenceGap(2))) {
-            found_gap = true;
-            break;
-        }
-    }
-    recovery.finish()?;
+    assert!(matches!(recovery.next(), Some(Ok(record)) if record.payload() == b"0"));
+    assert!(matches!(recovery.next(), Some(Ok(record)) if record.payload() == b"1"));
+    assert!(
+        matches!(recovery.next(), Some(Err(crate::Error::SequenceGap(2)))),
+        "should detect that record #2 is missing",
+    );
 
-    if found_gap {
-        return Ok(());
-    }
+    assert!(matches!(
+        recovery.finish(),
+        Err(crate::Error::IncompleteRecovery),
+    ));
 
-    panic!("should have detected sequence gap at 3");
+    Ok(())
+}
+
+#[test]
+fn wal_lists_sealed_fragment_paths() -> crate::Result<()> {
+    let dir = tempdir()?;
+
+    let mut wal = Wal::builder().create_new(dir.path())?;
+    assert_eq!(0, wal.sealed_fragment_paths().count());
+    wal.append(b"0")?;
+
+    wal.rotate()?;
+    wal.append(b"1")?;
+
+    wal.rotate()?;
+    wal.append(b"2")?;
+
+    let paths = wal.sealed_fragment_paths().collect::<Vec<_>>();
+    assert_eq!(
+        vec![dir.path().join("0.hwal"), dir.path().join("1.hwal")],
+        paths,
+        "only the sealed fragments, oldest first",
+    );
+    assert!(paths.iter().all(|path| path.exists()));
+
+    wal.prune(|fragment_id| fragment_id == 0)?;
+    assert_eq!(
+        vec![dir.path().join("1.hwal")],
+        wal.sealed_fragment_paths().collect::<Vec<_>>(),
+    );
+
+    Ok(())
 }
 
 /// Recovery with `RecoveryMode::SkipCorrupted`
@@ -509,7 +812,6 @@ mod skip_corrupted {
     use test_log::test;
 
     /// Flips a byte inside the first occurrence of `needle` in the fragment file
-    #[expect(clippy::indexing_slicing)]
     fn corrupt_bytes(path: &std::path::Path, needle: &[u8]) -> std::io::Result<()> {
         let mut bytes = std::fs::read(path)?;
 
@@ -545,7 +847,6 @@ mod skip_corrupted {
     }
 
     #[test]
-    #[expect(clippy::unwrap_used)]
     fn discards_corrupted_payload_and_continues() -> crate::Result<()> {
         let dir = tempdir()?;
 
@@ -559,16 +860,14 @@ mod skip_corrupted {
 
         corrupt_bytes(&dir.path().join("0.hwal"), b"payload-two")?;
 
-        // NOTE: The default mode still rejects the corrupted record
+        // NOTE: The default mode stops at the corrupted record (without calling `finish`,
+        // so the WAL stays intact)
         {
             let mut wal = Wal::builder().open(dir.path())?;
             let mut recovery = wal.recover()?;
 
             assert_eq!(b"payload-one", recovery.next().unwrap()?.payload());
-            assert!(matches!(
-                recovery.next(),
-                Some(Err(crate::Error::Io(error))) if error.kind() == std::io::ErrorKind::InvalidData,
-            ));
+            assert!(recovery.next().is_none());
         }
 
         let (recovered, skipped) = recover_all(dir.path(), RecoveryMode::SkipCorrupted)?;
@@ -643,6 +942,7 @@ mod skip_corrupted {
             let mut wal = Wal::builder().create_new(dir.path())?;
             wal.append(b"payload-one")?;
             wal.append(b"payload-two")?;
+
             wal.rotate()?;
             wal.append(b"payload-three")?;
             wal.flush(SyncAll)?;
@@ -661,17 +961,67 @@ mod skip_corrupted {
         Ok(())
     }
 
-    /// The frame header tells where the next record starts, so a corrupted header
-    /// is still an error, also in skip mode
+    /// A frame with a valid header (the header checksum is only 16 bits, so garbage can
+    /// pass it), a corrupted payload and an unexpected seqno is garbage, not a record
+    /// to skip, so it ends the fragment
     #[test]
-    #[expect(clippy::unwrap_used, clippy::indexing_slicing)]
-    fn rejects_corrupted_header() -> crate::Result<()> {
+    fn skipped_frame_with_unexpected_seqno_ends_fragment() -> crate::Result<()> {
+        let dir = tempdir()?;
+
+        let (first_end, second_end) = {
+            let mut wal = Wal::builder().create_new(dir.path())?;
+            wal.append(b"payload-one")?;
+            let first_end = wal.active_fragment_size();
+
+            wal.append(b"payload-two")?;
+            let second_end = wal.active_fragment_size();
+
+            wal.append(b"payload-three")?;
+            wal.flush(SyncAll)?;
+
+            (first_end, second_end)
+        };
+
+        // NOTE: Append a copy of the second record (seqno #1) with a corrupted payload
+        {
+            let path = dir.path().join("0.hwal");
+            let mut bytes = std::fs::read(&path)?;
+
+            #[expect(clippy::cast_possible_truncation)]
+            let mut frame = bytes[first_end as usize..second_end as usize].to_vec();
+
+            *frame.last_mut().expect("should not be empty") ^= 0xFF;
+            bytes.extend_from_slice(&frame);
+
+            std::fs::write(&path, bytes)?;
+        }
+
+        let (recovered, skipped) = recover_all(dir.path(), RecoveryMode::SkipCorrupted)?;
+
+        assert_eq!(
+            vec![
+                (0, b"payload-one".to_vec()),
+                (1, b"payload-two".to_vec()),
+                (2, b"payload-three".to_vec()),
+            ],
+            recovered,
+        );
+        assert_eq!(0, skipped);
+
+        Ok(())
+    }
+
+    /// The frame header tells where the next record starts, so a corrupted header
+    /// cannot be skipped, it ends the fragment like in the default mode
+    #[test]
+    fn corrupted_header_ends_fragment() -> crate::Result<()> {
         let dir = tempdir()?;
 
         let first_record_size = {
             let mut wal = Wal::builder().create_new(dir.path())?;
             wal.append(b"payload-one")?;
             let size = wal.active_fragment_size();
+
             wal.append(b"payload-two")?;
             wal.flush(SyncAll)?;
             size
@@ -696,10 +1046,26 @@ mod skip_corrupted {
         let mut recovery = wal.recover()?;
 
         assert_eq!(b"payload-one", recovery.next().unwrap()?.payload());
-        assert!(matches!(
-            recovery.next(),
-            Some(Err(crate::Error::Io(error))) if error.kind() == std::io::ErrorKind::InvalidData,
-        ));
+        assert!(recovery.next().is_none());
+        recovery.finish()?;
+
+        // NOTE: The corrupted record is cut off, so new records continue after the first one
+        assert_eq!(first_record_size, wal.active_fragment_size());
+        assert_eq!(
+            first_record_size,
+            std::fs::metadata(dir.path().join("0.hwal"))?.len(),
+        );
+
+        wal.append(b"payload-three")?;
+        wal.flush(SyncAll)?;
+        drop(wal);
+
+        let (recovered, skipped) = recover_all(dir.path(), RecoveryMode::SkipCorrupted)?;
+        assert_eq!(
+            vec![(0, b"payload-one".to_vec()), (1, b"payload-three".to_vec())],
+            recovered,
+        );
+        assert_eq!(0, skipped);
 
         Ok(())
     }
