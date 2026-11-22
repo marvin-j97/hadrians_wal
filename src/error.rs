@@ -14,8 +14,12 @@ pub enum Error {
     /// implying a WAL record is missing
     SequenceGap(SeqNo),
 
-    /// WAL contents are corrupted
-    Corrupted,
+    /// Recovery was finished before all records were replayed successfully
+    /// (it failed or was stopped early), so the WAL was left untouched
+    IncompleteRecovery,
+
+    /// Payload is too large (> 1 GiB)
+    PayloadTooLarge,
 }
 
 impl From<std::io::Error> for Error {
@@ -29,7 +33,8 @@ impl std::fmt::Display for Error {
         match self {
             Self::Io(e) => write!(f, "{e:?}"),
             Self::SequenceGap(s) => write!(f, "SequenceGap({s})"),
-            Self::Corrupted => write!(f, "Corrupted"),
+            Self::IncompleteRecovery => write!(f, "IncompleteRecovery"),
+            Self::PayloadTooLarge => write!(f, "PayloadTooLarge"),
         }
     }
 }
@@ -38,7 +43,7 @@ impl std::error::Error for Error {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
             Self::Io(e) => Some(e),
-            Self::SequenceGap(_) | Self::Corrupted => None,
+            Self::SequenceGap(_) | Self::IncompleteRecovery | Self::PayloadTooLarge => None,
         }
     }
 }

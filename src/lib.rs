@@ -52,6 +52,7 @@ mod builder;
 mod checksum;
 mod error;
 mod file;
+mod fragment_iter;
 mod io;
 mod record;
 mod recovery;
@@ -80,6 +81,13 @@ pub type FragmentId = u64;
 pub type SeqNo = u64;
 
 const HEADER: [u8; 4] = [b'H', b'W', 0x0, 0x0];
+
+/// The maximum payload length of a record (1 GiB)
+///
+/// NOTE: This is a soft limit, the frame format can encode larger lengths. Recovery treats
+/// a larger length as an invalid record, so garbage that passes the header checksum by
+/// chance cannot cause a huge allocation.
+const MAX_PAYLOAD_LEN: u64 = 1_024 * 1_024 * 1_024;
 
 /// Possible durability levels when flushing
 #[derive(Clone, Copy)]

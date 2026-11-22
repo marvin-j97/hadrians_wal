@@ -13,7 +13,7 @@ use crate::checksum::ChecksummedWriter;
 use crate::file::fsync_directory;
 use crate::io::CountingWriter;
 use crate::recovery::{find_active_fragment_file, Recovery};
-use crate::{DurabilityLevel, FragmentId, SeqNo, HEADER};
+use crate::{DurabilityLevel, FragmentId, SeqNo, HEADER, MAX_PAYLOAD_LEN};
 
 /// A file-based write-ahead log
 pub struct Wal {
@@ -223,8 +223,13 @@ impl Wal {
     ///
     /// # Errors
     ///
-    /// Errors if an I/O error occurred.
+    /// Errors if an I/O error occurred, or if the payload is larger than 1 GiB
     pub fn append(&mut self, payload: &[u8]) -> crate::Result<()> {
+        if payload.len() as u64 > MAX_PAYLOAD_LEN {
+            log::error!("Payload too large: {} bytes", payload.len());
+            return Err(crate::Error::PayloadTooLarge);
+        }
+
         // WAL record frame format (integers are little-endian):
         //
         // +------------+--------+-----------+--------------+-------------+---------+
@@ -233,18 +238,6 @@ impl Wal {
         // +------------+--------+-----------+--------------+-------------+---------+
         // | "HW\0\0"   | ???    | -         | u32          | ?           | bytes   |
         // +------------+--------+-----------+--------------+-------------+---------+
-
-        // 36 byte values:
-        //
-        // initial: 28816
-        // | header     | seqno  | hash type | payload hash | payload len | payload | trailer  |
-        // | 4 bytes    | 8      | 1 byte    | 4 bytes      | 4 bytes     | N bytes | 2 bytes  |
-        //
-        // move hash type into header: 28328
-        //
-        // change payload len to u64 varint: 26860
-        //
-        // change seqno format: 24404
 
         let mut counter = CountingWriter::new(&mut self.writer);
 
