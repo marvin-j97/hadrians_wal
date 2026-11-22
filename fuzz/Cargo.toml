@@ -1,0 +1,11 @@
+[package]
+name = "fuzz"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[dependencies]
+clap = { version = "4.6.9", features = ["derive"] }
+fastrand = "2.3.0"
+hwal = { package = "hwal", path = ".." }
+tempfile = "3.27.0"
