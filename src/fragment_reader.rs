@@ -74,6 +74,10 @@ impl FragmentReader {
         self.base_seqno
     }
 
+    pub(crate) fn id(&self) -> FragmentId {
+        self.id
+    }
+
     fn decode_next_record(&mut self) -> crate::Result<Option<Frame>> {
         let mut header = [0; 4];
 

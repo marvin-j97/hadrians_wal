@@ -52,7 +52,7 @@ mod builder;
 mod checksum;
 mod error;
 mod file;
-mod fragment_iter;
+mod fragment_reader;
 mod io;
 mod record;
 mod recovery;
