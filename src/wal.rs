@@ -83,9 +83,12 @@ impl Wal {
             active_path.display(),
         );
 
+        let active = OpenOptions::new().write(true).open(active_path)?;
+        active.sync_all()?;
+
         Ok(Self {
             path,
-            writer: BufWriter::new(OpenOptions::new().write(true).open(active_path)?),
+            writer: BufWriter::new(active),
             current_fragment: opts.name_strategy.extract_id(&active_fragment.file_name()),
             seqno: SeqNo::default(),
             active_size: 0,
