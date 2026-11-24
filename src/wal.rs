@@ -73,8 +73,15 @@ impl Wal {
     }
 
     pub(crate) fn open(path: PathBuf, opts: Options) -> crate::Result<Self> {
-        let active_fragment = find_active_fragment_file(&path, &*opts.name_strategy)?
-            .expect("active WAL fragment should exist");
+        let Some(active_fragment) = find_active_fragment_file(&path, &*opts.name_strategy)? else {
+            log::error!("No WAL fragment found in {}", path.display());
+
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::NotFound,
+                format!("no WAL fragment found in {}", path.display()),
+            )
+            .into());
+        };
 
         let active_path = active_fragment.path();
 
@@ -105,6 +112,19 @@ impl Wal {
     /// Errors if an I/O error occurred.
     pub(crate) fn create(path: PathBuf, opts: Options) -> crate::Result<Self> {
         log::debug!("Creating WAL at {}", path.display());
+
+        if let Some(existing) = find_active_fragment_file(&path, &*opts.name_strategy)? {
+            log::error!(
+                "Cannot create WAL, fragment {} already exists",
+                existing.path().display(),
+            );
+
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::AlreadyExists,
+                format!("WAL fragment {} already exists", existing.path().display()),
+            )
+            .into());
+        }
 
         let writer = {
             let file = File::create_new(opts.name_strategy.fmt(&path, FragmentId::default()))?;

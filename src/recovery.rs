@@ -32,9 +32,13 @@ impl Replay {
         name_strategy: Arc<dyn NameStrategy>,
         mode: RecoveryMode,
     ) -> crate::Result<Self> {
-        let id = fragments
-            .pop_front()
-            .expect("should have at least one fragment");
+        let Some(id) = fragments.pop_front() else {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::NotFound,
+                format!("no WAL fragment found in {}", path.display()),
+            )
+            .into());
+        };
 
         let inner = Some(FragmentReader::new(&path, id, &*name_strategy, mode, None)?);
 

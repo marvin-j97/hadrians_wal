@@ -121,7 +121,17 @@ impl FragmentReader {
         let seqno = if self.item_count == 0 {
             reader.read_u64::<LE>()?
         } else {
-            reader.read_u64_varint()? + self.base_seqno
+            // NOTE: The header checksum is not verified yet, so the delta may be garbage
+            let Some(seqno) = reader.read_u64_varint()?.checked_add(self.base_seqno) else {
+                log::trace!(
+                    "WAL fragment #{} ends at an invalid record after position {} (seqno overflow)",
+                    self.id,
+                    self.last_valid_pos,
+                );
+                return Ok(None);
+            };
+
+            seqno
         };
 
         let expected_hash = reader.read_u32::<LE>()?;

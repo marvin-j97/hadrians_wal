@@ -1198,3 +1198,97 @@ mod skip_corrupted {
         Ok(())
     }
 }
+
+fn recover_all(wal: &mut Wal) -> crate::Result<Vec<Vec<u8>>> {
+    let mut recovery = wal.recover()?;
+    let mut out = Vec::new();
+    for record in recovery.by_ref() {
+        out.push(record?.payload().to_vec());
+    }
+    recovery.finish()?;
+    Ok(out)
+}
+
+#[test]
+fn garbage_tail_with_huge_seqno_delta_does_not_panic() -> crate::Result<()> {
+    let dir = tempdir()?;
+
+    {
+        let mut wal = Wal::builder().create_new(dir.path())?;
+        wal.append(b"a")?;
+        wal.rotate()?;
+        // NOTE: Fragment 1 has base seqno 1
+        wal.append(b"b")?;
+        wal.flush(SyncAll)?;
+    }
+
+    {
+        let mut file = std::fs::OpenOptions::new()
+            .append(true)
+            .open(dir.path().join("1.hwal"))?;
+
+        file.write_all(b"HW\0\0")?;
+        // u64::MAX as LEB128
+        file.write_all(&[0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0x01])?;
+        file.write_all(&[0; 16])?;
+        file.sync_all()?;
+    }
+
+    let mut wal = Wal::builder().open(dir.path())?;
+    assert_eq!(recover_all(&mut wal)?, vec![b"a".to_vec(), b"b".to_vec()]);
+
+    Ok(())
+}
+
+#[test]
+fn create_new_fails_on_pruned_wal() -> crate::Result<()> {
+    let dir = tempdir()?;
+
+    {
+        let mut wal = Wal::builder().create_new(dir.path())?;
+        wal.append(b"a")?;
+        wal.rotate()?;
+        wal.append(b"b")?;
+        wal.flush(SyncAll)?;
+        wal.prune(|_| true)?;
+    }
+    assert!(!dir.path().join("0.hwal").exists());
+    assert!(dir.path().join("1.hwal").exists());
+
+    assert!(
+        Wal::builder().create_new(dir.path()).is_err(),
+        "create_new should fail, the folder contains a WAL",
+    );
+
+    Ok(())
+}
+
+/// Follow-up of the above: what happens to the data.
+#[test]
+fn create_new_on_pruned_wal_does_not_destroy_data() -> crate::Result<()> {
+    let dir = tempdir()?;
+
+    {
+        let mut wal = Wal::builder().create_new(dir.path())?;
+        wal.append(b"a")?;
+        wal.rotate()?;
+        wal.append(b"b")?;
+        wal.flush(SyncAll)?;
+        wal.prune(|_| true)?;
+    }
+
+    drop(Wal::builder().create_new(dir.path()));
+
+    let mut wal = Wal::builder().open(dir.path())?;
+    assert_eq!(recover_all(&mut wal)?, vec![b"b".to_vec()]);
+
+    Ok(())
+}
+
+/// Opening an empty folder panics instead of returning an error.
+#[test]
+fn open_empty_folder_returns_error() -> crate::Result<()> {
+    let dir = tempdir()?;
+    assert!(Wal::builder().open(dir.path()).is_err());
+    Ok(())
+}
