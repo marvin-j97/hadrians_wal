@@ -26,7 +26,18 @@ pub struct DefaultNameStrategy;
 
 impl DefaultNameStrategy {
     fn parse_id(filename: &OsStr) -> Option<FragmentId> {
-        filename.to_str()?.strip_suffix(".hwal")?.parse().ok()
+        let stem = filename.to_str()?.strip_suffix(".hwal")?;
+
+        // NOTE: Only the canonical form counts (no `+1` or `01`),
+        // otherwise `fmt` would not map the ID back to the same file
+        if stem.is_empty() || !stem.bytes().all(|b| b.is_ascii_digit()) {
+            return None;
+        }
+        if stem.len() > 1 && stem.starts_with('0') {
+            return None;
+        }
+
+        stem.parse().ok()
     }
 }
 

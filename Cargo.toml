@@ -18,7 +18,6 @@ path = "src/lib.rs"
 [dependencies]
 byteorder = { package = "byteorder-lite", version = "0.1.0" }
 log = "0.4.34"
-tempfile = "3.27.0"
 varint-rs = "2.2.1"
 xxhash-rust = { version = "0.8.19", features = ["xxh3"] }
 

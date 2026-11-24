@@ -169,3 +169,32 @@ fn custom_name_strategy_with_fixed_width_ids() -> hwal::Result<()> {
 
     Ok(())
 }
+
+#[test]
+fn default_name_strategy_ignores_non_canonical_ids() -> hwal::Result<()> {
+    let dir = tempfile::tempdir()?;
+
+    {
+        let mut wal = Wal::builder().create_new(dir.path())?;
+        wal.append(b"a")?;
+        wal.flush(hwal::DurabilityLevel::SyncAll)?;
+    }
+
+    for name in ["+1.hwal", "01.hwal", "00.hwal", ".hwal", "._0.hwal"] {
+        std::fs::write(dir.path().join(name), b"junk")?;
+    }
+
+    let mut wal = Wal::builder().open(dir.path())?;
+    assert_eq!(0, wal.active_fragment_id());
+
+    let mut recovery = wal.recover()?;
+    let mut recovered = Vec::new();
+    for record in recovery.by_ref() {
+        recovered.push(record?.payload().to_vec());
+    }
+    recovery.finish()?;
+
+    assert_eq!(recovered, vec![b"a".to_vec()]);
+
+    Ok(())
+}

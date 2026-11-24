@@ -114,8 +114,7 @@ impl Wal {
             BufWriter::new(file)
         };
 
-        #[expect(clippy::expect_used)]
-        fsync_directory(path.parent().expect("should have parent"))?;
+        fsync_directory(&path)?;
 
         Ok(Self {
             path,
