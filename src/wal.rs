@@ -264,9 +264,9 @@ impl Wal {
         //
         // +------------+--------+-----------+--------------+-------------+---------+
         // | header     | seqno  | -         | payload hash | payload len | payload |
-        // | 4 bytes    | ?      |           | 4 bytes      | ? bytes     | N bytes |
+        // | 4 bytes    | ?      |           | 8 bytes      | ? bytes     | N bytes |
         // +------------+--------+-----------+--------------+-------------+---------+
-        // | "HW\0\0"   | ???    | -         | u32          | ?           | bytes   |
+        // | "HW\0\0"   | ???    | -         | u64          | ?           | bytes   |
         // +------------+--------+-----------+--------------+-------------+---------+
 
         let mut counter = CountingWriter::new(&mut self.writer);
@@ -284,15 +284,11 @@ impl Wal {
                 writer.write_u64_varint(self.seqno - self.base_seqno)?;
             }
 
-            #[expect(
-                clippy::cast_possible_truncation,
-                reason = "we purposefully only use the lower 32 bits of the hash"
-            )]
-            writer.write_u32::<LE>({
+            writer.write_u64::<LE>({
                 let mut h = xxhash_rust::xxh3::Xxh3Default::default();
                 h.write(payload);
 
-                h.digest() as u32
+                h.digest()
             })?;
             writer.write_u64_varint(payload.len() as u64)?;
 

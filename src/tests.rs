@@ -181,7 +181,7 @@ fn too_large_payload_len_ends_fragment() -> crate::Result<()> {
     // NOTE: The second record of a fragment: magic, seqno delta, payload hash, payload length
     let mut frame = HEADER.to_vec();
     frame.write_u64_varint(1)?;
-    frame.write_u32::<LE>(0)?;
+    frame.write_u64::<LE>(0)?;
     frame.write_u64_varint(u64::MAX)?;
 
     #[expect(clippy::cast_possible_truncation)]
@@ -1161,7 +1161,7 @@ mod skip_corrupted {
             let path = dir.path().join("0.hwal");
             let mut bytes = std::fs::read(&path)?;
 
-            let payload_len_pos = first_record_size as usize + "HW\0\0".len() + 1 + 4;
+            let payload_len_pos = first_record_size as usize + "HW\0\0".len() + 1 + 8;
             bytes[payload_len_pos] ^= 0x01;
 
             std::fs::write(&path, bytes)?;

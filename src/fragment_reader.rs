@@ -134,7 +134,7 @@ impl FragmentReader {
             seqno
         };
 
-        let expected_hash = reader.read_u32::<LE>()?;
+        let expected_hash = reader.read_u64::<LE>()?;
 
         let payload_len = reader.read_u64_varint()?;
 
@@ -177,11 +177,7 @@ impl FragmentReader {
         let mut hasher = xxhash_rust::xxh3::Xxh3Default::default();
         hasher.write(&payload);
 
-        #[expect(
-            clippy::cast_possible_truncation,
-            reason = "we purposefully only use the lower 32 bits of the hash"
-        )]
-        let payload_is_valid = hasher.digest() as u32 == expected_hash;
+        let payload_is_valid = hasher.digest() == expected_hash;
 
         if !payload_is_valid && self.mode != RecoveryMode::SkipCorrupted {
             log::trace!(
