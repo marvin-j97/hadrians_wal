@@ -2,7 +2,7 @@
 name = "hwal"
 description = "A simple file-based, rotating write-ahead log with checksumming"
 license = "MIT OR Apache-2.0"
-version = "0.0.1"
+version = "0.1.0"
 edition = "2021"
 rust-version = "1.87.0"
 include = ["src/**/*", "LICENSE-APACHE", "LICENSE-MIT", "README.md"]
