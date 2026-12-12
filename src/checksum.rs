@@ -2,39 +2,6 @@
 // This source code is licensed under both the Apache 2.0 and MIT License
 // (found in the LICENSE-* files in the repository)
 
-pub struct ChecksummedWriter<W: std::io::Write> {
-    inner: W,
-    hasher: xxhash_rust::xxh3::Xxh3Default,
-}
-
-impl<W: std::io::Write> ChecksummedWriter<W> {
-    pub fn new(writer: W) -> Self {
-        Self {
-            inner: writer,
-            hasher: xxhash_rust::xxh3::Xxh3Default::new(),
-        }
-    }
-
-    pub fn checksum(&self) -> u128 {
-        self.hasher.digest128()
-    }
-}
-
-impl<W: std::io::Write> std::io::Write for ChecksummedWriter<W> {
-    fn flush(&mut self) -> std::io::Result<()> {
-        self.inner.flush()
-    }
-
-    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
-        let n = self.inner.write(buf)?;
-
-        #[expect(clippy::indexing_slicing)]
-        self.hasher.update(&buf[..n]);
-
-        Ok(n)
-    }
-}
-
 pub struct ChecksummedReader<R: std::io::Read> {
     inner: R,
     hasher: xxhash_rust::xxh3::Xxh3Default,

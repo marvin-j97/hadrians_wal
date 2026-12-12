@@ -1,6 +1,5 @@
 use std::collections::VecDeque;
 use std::fs::{File, OpenOptions};
-use std::hash::Hasher;
 use std::io::{BufWriter, Write};
 use std::path::{Path, PathBuf};
 
@@ -9,11 +8,12 @@ use varint_rs::VarintWriter;
 
 use crate::builder::Options;
 pub use crate::builder::{Builder, NameStrategy};
-use crate::checksum::ChecksummedWriter;
 use crate::file::fsync_directory;
-use crate::io::CountingWriter;
 use crate::recovery::{find_active_fragment_file, Recovery};
 use crate::{DurabilityLevel, FragmentId, SeqNo, HEADER, MAX_PAYLOAD_LEN};
+
+// TODO: no magic numbers
+const MAX_FRAME_HEADER_LEN: usize = HEADER.len() + 10 + 8 + 10;
 
 /// A file-based write-ahead log
 pub struct Wal {
@@ -260,20 +260,10 @@ impl Wal {
             return Err(crate::Error::PayloadTooLarge);
         }
 
-        // WAL record frame format (integers are little-endian):
-        //
-        // +------------+--------+-----------+--------------+-------------+---------+
-        // | header     | seqno  | -         | payload hash | payload len | payload |
-        // | 4 bytes    | ?      |           | 8 bytes      | ? bytes     | N bytes |
-        // +------------+--------+-----------+--------------+-------------+---------+
-        // | "HW\0\0"   | ???    | -         | u64          | ?           | bytes   |
-        // +------------+--------+-----------+--------------+-------------+---------+
+        let mut header = [0u8; MAX_FRAME_HEADER_LEN];
 
-        let mut counter = CountingWriter::new(&mut self.writer);
-
-        // Write WAL header
-        let checksum = {
-            let mut writer = ChecksummedWriter::new(&mut counter);
+        let header_len = {
+            let mut writer = header.as_mut_slice();
 
             writer.write_all(&HEADER)?;
 
@@ -284,29 +274,30 @@ impl Wal {
                 writer.write_u64_varint(self.seqno - self.base_seqno)?;
             }
 
-            writer.write_u64::<LE>({
-                let mut h = xxhash_rust::xxh3::Xxh3Default::default();
-                h.write(payload);
-
-                h.digest()
-            })?;
+            writer.write_u64::<LE>(xxhash_rust::xxh3::xxh3_64(payload))?;
             writer.write_u64_varint(payload.len() as u64)?;
 
-            #[expect(
-                clippy::cast_possible_truncation,
-                reason = "we purposefully only use the lower 16 bits of the hash"
-            )]
-            {
-                writer.checksum() as u16
-            }
+            MAX_FRAME_HEADER_LEN - writer.len()
         };
-        counter.write_u16::<LE>(checksum)?;
+
+        // NOTE: The frame checksum covers the header up to here, and is stored right after it
+        let (hashed, _) = header.split_at(header_len);
+
+        #[expect(
+            clippy::cast_possible_truncation,
+            reason = "we purposefully only use the lower 16 bits of the hash"
+        )]
+        let checksum = xxhash_rust::xxh3::xxh3_128(hashed) as u16;
+
+        self.writer.write_all(hashed)?;
+        self.writer.write_u16::<LE>(checksum)?;
+        let header_len = header_len + std::mem::size_of::<u16>();
 
         // Write payload
-        counter.write_all(payload)?;
+        self.writer.write_all(payload)?;
 
         self.seqno += 1;
-        self.active_size += counter.count() as u64;
+        self.active_size += (header_len + payload.len()) as u64;
 
         Ok(())
     }
