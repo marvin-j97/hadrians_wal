@@ -1,7 +1,8 @@
 //! Model-based fuzzer for hwal
 //!
-//! Runs random WAL operations (append, rotate, recover, write a garbage tail) and checks
-//! after every recovery that the recovered records match an in-memory model.
+//! Runs random WAL operations (append, rotate, prune, recover, write a garbage tail) and checks
+//! after every recovery that the recovered records (and the fragments they are in) match an
+//! in-memory model.
 //!
 //! Usage: `cargo run --release -- [--seed <SEED>] [--runs <RUNS>] [--base-path <DIR>]`
 //!
@@ -18,17 +19,25 @@ use std::panic::AssertUnwindSafe;
 use std::path::{Path, PathBuf};
 
 use clap::Parser;
-use hwal::{DurabilityLevel, RecoveryMode, Wal};
+use hwal::{DurabilityLevel, FragmentId, RecoveryMode, Wal};
 
 const OPS_PER_RUN: usize = 1_000;
 
 /// The WAL magic bytes, so garbage can look like the start of a record
 const MAGIC: &[u8] = b"HW\0\0";
 
+/// A recovered (or expected) record: the fragment it is in, and its payload
+type Record = (FragmentId, Vec<u8>);
+
 #[derive(Debug)]
 enum Op {
     Append(usize),
     Rotate,
+
+    /// Prunes the oldest `n` sealed fragments (`n` modulo the number of sealed fragments + 1,
+    /// so it can prune none or all of them)
+    Prune(usize),
+
     Recover,
     WriteGarbageTail(Vec<u8>),
 }
@@ -121,7 +130,7 @@ fn fuzz_run(seed: u64, base_path: &Path) -> Result<(), String> {
     };
 
     // The records that have to be recovered, in order
-    let mut model: Vec<Vec<u8>> = Vec::new();
+    let mut model: Vec<Record> = Vec::new();
 
     let mut log: Vec<Op> = Vec::new();
 
@@ -159,7 +168,7 @@ fn run_ops(
     rng: &mut fastrand::Rng,
     config: &Config,
     base_path: &Path,
-    model: &mut Vec<Vec<u8>>,
+    model: &mut Vec<Record>,
     log: &mut Vec<Op>,
 ) -> Result<(), Box<dyn std::error::Error>> {
     let dir = tempfile::tempdir_in(base_path)?;
@@ -174,10 +183,53 @@ fn run_ops(
             Op::Append(len) => {
                 let payload: Vec<u8> = std::iter::repeat_with(|| rng.u8(..)).take(*len).collect();
                 wal.append(&payload)?;
-                model.push(payload);
+                model.push((wal.active_fragment_id(), payload));
             }
             Op::Rotate => {
                 wal.rotate()?;
+            }
+            Op::Prune(n) => {
+                let sealed_before: Vec<PathBuf> = wal.sealed_fragment_paths().collect();
+                let mut left = n % (sealed_before.len() + 1);
+
+                let mut pruned: Vec<FragmentId> = Vec::new();
+                wal.prune(|id| {
+                    if left == 0 {
+                        return false;
+                    }
+                    left -= 1;
+                    pruned.push(id);
+                    true
+                })?;
+
+                if wal.sealed_fragment_count() != sealed_before.len() - pruned.len() {
+                    return Err(format!(
+                        "{} sealed fragments after pruning {}, expected {}",
+                        wal.sealed_fragment_count(),
+                        pruned.len(),
+                        sealed_before.len() - pruned.len(),
+                    )
+                    .into());
+                }
+
+                // NOTE: Only the oldest fragments are pruned, and their files are gone
+                for (path, id) in sealed_before.iter().zip(&pruned) {
+                    if fragment_id_of(path) != *id {
+                        return Err(
+                            format!("pruned fragment #{id}, expected {}", path.display()).into(),
+                        );
+                    }
+                    if path.exists() {
+                        return Err(
+                            format!("pruned fragment {} still exists", path.display()).into()
+                        );
+                    }
+                }
+                if let Some(path) = wal.sealed_fragment_paths().find(|path| !path.exists()) {
+                    return Err(format!("sealed fragment {} is missing", path.display()).into());
+                }
+
+                model.retain(|(id, _)| !pruned.contains(id));
             }
             Op::Recover => {
                 let expected_size = wal.active_fragment_size();
@@ -225,7 +277,8 @@ fn random_op(rng: &mut fastrand::Rng) -> Op {
             };
             Op::Append(len)
         }
-        65..80 => Op::Rotate,
+        65..77 => Op::Rotate,
+        77..80 => Op::Prune(rng.usize(..)),
         80..90 => Op::Recover,
         _ => {
             let len = rng.usize(1..64);
@@ -241,12 +294,19 @@ fn random_op(rng: &mut fastrand::Rng) -> Op {
     }
 }
 
+fn fragment_id_of(path: &Path) -> FragmentId {
+    path.file_stem()
+        .and_then(|stem| stem.to_str())
+        .and_then(|stem| stem.parse().ok())
+        .expect("fragment should have a numeric name")
+}
+
 /// Reopens and recovers the WAL, and compares it to the model
 #[expect(clippy::type_complexity)]
 fn reopen(
     config: &Config,
     path: &Path,
-    model: &[Vec<u8>],
+    model: &[Record],
     expected_size: u64,
 ) -> Result<(Wal, Result<(), Box<dyn std::error::Error>>), Box<dyn std::error::Error>> {
     let mut wal = config.builder().open(path)?;
@@ -256,7 +316,8 @@ fn reopen(
 
         let mut recovered = Vec::new();
         for record in recovery.by_ref() {
-            recovered.push(record?.payload().to_vec());
+            let record = record?;
+            recovered.push((record.fragment_id(), record.payload().to_vec()));
         }
         recovery.finish()?;
 
@@ -270,7 +331,11 @@ fn reopen(
         }
 
         if let Some(idx) = recovered.iter().zip(model).position(|(a, b)| a != b) {
-            return Err(format!("record #{idx} differs from the model").into());
+            return Err(format!(
+                "record #{idx} differs from the model (fragment #{}, expected #{})",
+                recovered[idx].0, model[idx].0,
+            )
+            .into());
         }
 
         if wal.active_fragment_size() != expected_size {
